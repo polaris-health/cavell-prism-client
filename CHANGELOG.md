@@ -6,7 +6,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-## [0.10.1] - 2026-11-24
+## [0.10.1] - 2026-12-11
 
 ### Security
 
@@ -24,6 +24,8 @@ adheres to [Semantic Versioning](https://semver.org/).
 - The lockfile is resolved for Python 3.11.5 and newer, because the patched
   soupsieve releases require it. `uv sync` for development needs 3.11.5+;
   the package itself still supports Python 3.11 and later.
+- The copyright holder in `LICENSE` is now Polaris Health BV, the legal
+  entity behind Cavell. The license remains MIT.
 
 ## [0.10.0] - 2026-11-13
 
