@@ -27,6 +27,31 @@ adheres to [Semantic Versioning](https://semver.org/).
 - The copyright holder in `LICENSE` is now Polaris Health BV, the legal
   entity behind Cavell. The license remains MIT.
 
+### Fixed
+
+- **Reference ranges in the formats lab systems export.** `reference_low` and
+  `reference_high` used to accept only plain numbers, so a row with a range
+  such as `<5`, `>60` or `3.5-5.1` was rejected, losing a valid result. Either
+  column now takes a limit (`<5` or `<=5` is an upper bound, `>60` a lower
+  one, whichever column it is in) or a whole range in one cell. A text bound
+  (`Negatief`) is left out instead of rejecting the row. Ambiguous numbers
+  (`1,000`) and columns that disagree on a bound are still rejected, with a
+  reason that names the accepted forms.
+- Reference bounds read from a database `NUMERIC` / `DECIMAL` column (a
+  `Decimal`) were rejected as "not numeric"; they are now read as numbers.
+- **More comparator spellings in `value`.** `≤5`, `≥60`, `=<5`, `=>60` and
+  `< =5` are read as `<=` / `>=`, so they become a number with a comparator
+  instead of text.
+
+### Added
+
+- **Warnings for rows stored differently from how they were given.** A value
+  that is not a plain number (`5.2 H`, `< 5.0 mmol/L`), a unit or reference
+  range dropped because the value is text, and a text reference bound are
+  logged at WARNING on `cavell_client.labs`, grouped by kind with the first
+  rows of each. See "Warnings: stored, but not as given" in the CSV field
+  reference.
+
 ## [0.10.0] - 2026-11-13
 
 ### Added

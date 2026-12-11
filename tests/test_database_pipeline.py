@@ -422,6 +422,25 @@ class TestLabsFromDatabase:
         sent = [row for request in client._api.lab_requests for row in request]
         assert {r["lab_result_id"]: r["value"] for r in sent}["L1"] == "12.5"
 
+    def test_notes_name_the_query_row(self, client, lab_conn, caplog):
+        """A row stored with a caveat is reported by its query-result row,
+        not its position in the chunk."""
+        lab_conn.execute(
+            "INSERT INTO labs VALUES "
+            "('L7', 'MRN-2', 'Culture', 'Negatief', 'IU/mL', '2024-01-13')"
+        )
+        _seed_lab_patients(client, "MRN-1", "MRN-2")
+        with caplog.at_level(logging.WARNING, logger="cavell_client.labs"):
+            self._ingest(client, lab_conn, chunk_size=2)
+        notes = [
+            r.getMessage() for r in caplog.records if r.name == "cavell_client.labs"
+        ]
+        assert notes == [
+            "1 lab result(s): the value is text, so its unit is not stored "
+            "(a text result in FHIR has no unit)",
+            "  lab_result L7 patient=MRN-2 row=6: value 'Negatief', unit 'IU/mL'",
+        ]
+
     def test_rerun_sends_nothing_already_ingested(self, client, lab_conn):
         _seed_lab_patients(client, "MRN-1", "MRN-2")
         self._ingest(client, lab_conn)

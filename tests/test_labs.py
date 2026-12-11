@@ -398,7 +398,8 @@ def test_row_validation_rejections(httpx_mock, client):
         [
             _result(lab_result_id="LAB-1"),
             _result(lab_result_id="LAB-2", value="   "),
-            _result(lab_result_id="LAB-3", reference_low="high-ish"),
+            # "<5" is an upper bound, and the high column says 10.
+            _result(lab_result_id="LAB-3", reference_low="<5", reference_high="10"),
             _result(lab_result_id="LAB-4", status="bogus"),
             _result(lab_result_id="LAB-1", value="9.9"),  # duplicate id
             _result(lab_result_id="LAB 6"),  # space breaks the query string
@@ -417,12 +418,17 @@ def test_row_validation_rejections(httpx_mock, client):
     ]
     reasons = [r.reason for r in outcome.rejected]
     assert reasons[0] == "value must be non-empty"
-    assert reasons[1] == "reference_low is not numeric: 'high-ish'"
+    assert reasons[1] == (
+        "reference_low and reference_high give different high bounds: "
+        "reference_low '<5' and reference_high '10'"
+    )
     assert "status must be one of" in reasons[2]
     assert reasons[3] == "duplicate lab_result_id (first used by row 0)"
     assert "lab_result_id may only contain" in reasons[4]
     # '1,000' is ambiguous (1.0 vs 1000) — rejected, never guessed at.
-    assert reasons[5] == "reference_high is not numeric: '1,000'"
+    assert reasons[5].startswith(
+        "reference_high '1,000' is ambiguous: use a period as the decimal separator"
+    )
 
 
 def test_server_rejections_mapped_to_original_indices(httpx_mock, client):
@@ -652,3 +658,293 @@ def test_negative_retry_after_is_floored(httpx_mock, client):
 
     body = client._api.ingest_lab_results(patient_id="pat-1", rows=[{"x": 1}])
     assert body["count"] == 1
+
+
+# --- value spellings, reference-range formats, notes ---
+
+
+@pytest.mark.parametrize(
+    ("raw", "sent"),
+    [
+        ("≤5", "<=5"),
+        ("⩽ 5", "<=5"),
+        ("=<5", "<=5"),
+        ("< =5", "<=5"),
+        ("≥60", ">=60"),
+        ("⩾60", ">=60"),
+        ("=> 60", ">=60"),
+        ("> = 60", ">=60"),
+        ("≤0,5", "<=0,5"),  # the API reads the decimal comma
+        # Already what the API reads, or text: left exactly as given.
+        ("<5", "<5"),
+        ("<= 5", "<= 5"),
+        (">=60", ">=60"),
+        ("≥ 5 mmol/L", "≥ 5 mmol/L"),
+        ("≤ 3 maanden", "≤ 3 maanden"),
+        ("Negatief", "Negatief"),
+    ],
+)
+def test_comparator_spellings_normalized(raw, sent):
+    """Other spellings of <= and >= become the ones the API reads, but only
+    in front of a plain number: a text result stays verbatim."""
+    assert _result(value=raw).value == sent
+
+
+@pytest.mark.parametrize(
+    ("low", "high", "expected"),
+    [
+        # Plain numbers, as before.
+        (3.5, 5.1, (3.5, 5.1)),
+        ("3,5", "5,1", (3.5, 5.1)),
+        # A limit is a bound on its own side, whichever column it is in.
+        (None, "<5", (None, 5.0)),
+        (None, "<= 5", (None, 5.0)),
+        (None, "≤5", (None, 5.0)),
+        ("<5", None, (None, 5.0)),
+        (">60", None, (60.0, None)),
+        (None, ">= 60", (60.0, None)),
+        (None, "≥60", (60.0, None)),
+        ("> 0,5", None, (0.5, None)),
+        # A whole range in one cell.
+        ("3.5-5.1", None, (3.5, 5.1)),
+        (None, "3.5 - 5.1", (3.5, 5.1)),
+        ("3,5–5,1", None, (3.5, 5.1)),
+        ("-2 - 2", None, (-2.0, 2.0)),
+        ("-2--1", None, (-2.0, -1.0)),
+        # Columns that agree are fine.
+        ("3.5-5.1", "5.1", (3.5, 5.1)),
+        (">60", "<120", (60.0, 120.0)),
+    ],
+)
+def test_reference_range_formats(low, high, expected):
+    from cavell_client.labs import _reference_range
+
+    reference = _reference_range(_result(reference_low=low, reference_high=high))
+    assert (reference.low, reference.high) == expected
+    assert reference.problem is None
+    assert reference.dropped == ()
+
+
+@pytest.mark.parametrize(
+    ("low", "high", "dropped"),
+    [
+        ("Negatief", None, ("reference_low 'Negatief'",)),
+        (None, "neg", ("reference_high 'neg'",)),
+        (
+            "see report",
+            "<5 mg/L",
+            ("reference_low 'see report'", "reference_high '<5 mg/L'"),
+        ),
+    ],
+)
+def test_text_reference_bounds_dropped_not_rejected(low, high, dropped):
+    from cavell_client.labs import _content_problem, _reference_range
+
+    result = _result(reference_low=low, reference_high=high)
+    reference = _reference_range(result)
+    assert (reference.low, reference.high) == (None, None)
+    assert reference.dropped == dropped
+    assert _content_problem(result) is None
+
+
+def test_text_bound_keeps_the_other_column():
+    from cavell_client.labs import _reference_range
+
+    reference = _reference_range(_result(reference_low="n.v.t.", reference_high=5.1))
+    assert (reference.low, reference.high) == (None, 5.1)
+    assert reference.dropped == ("reference_low 'n.v.t.'",)
+
+
+@pytest.mark.parametrize(
+    ("low", "high", "reason"),
+    [
+        ("1,000", None, "reference_low '1,000' is ambiguous"),
+        (None, "<1,000", "reference_high '<1,000' is ambiguous"),
+        ("1,000-2,000", None, "reference_low '1,000-2,000' is ambiguous"),
+        ("1.234,5", None, "reference_low '1.234,5' is ambiguous"),
+        ("<5", "10", "give different high bounds"),
+        ("3.5-5.1", "6", "give different high bounds"),
+        (">60", "3.5-5.1", "give different low bounds"),
+    ],
+)
+def test_reference_range_rejections(low, high, reason):
+    from cavell_client.labs import _content_problem
+
+    problem = _content_problem(_result(reference_low=low, reference_high=high))
+    assert problem is not None
+    assert reason in problem
+
+
+@pytest.mark.parametrize(
+    ("value", "kind"),
+    [
+        ("212", "number"),
+        ("-0.3", "number"),
+        ("6,4", "number"),
+        ("<5", "number"),
+        ("< 5", "number"),
+        (">=60", "number"),
+        ("<0,5", "number"),
+        ("1,234", "ambiguous"),
+        ("1.234,5", "ambiguous"),
+        ("150 000", "ambiguous"),
+        ("< 1,000", "ambiguous"),
+        ("Negatief", "text"),
+        ("++", "text"),
+        ("-", "text"),
+        ("1:160", "text"),
+        ("5.2 H", "text"),
+        ("< 5.0 mmol/L", "text"),
+        ("=<", "text"),
+    ],
+)
+def test_value_kind_mirrors_the_api(value, kind):
+    from cavell_client.labs import _value_kind
+
+    assert _value_kind(value) == kind
+
+
+def _ingest_request_rows(httpx_mock):
+    request = next(
+        r
+        for r in httpx_mock.get_requests()
+        if str(r.url).endswith("/ingest/lab-results")
+    )
+    return json.loads(request.content)["rows"]
+
+
+def test_ingest_sends_parsed_reference_ranges(httpx_mock, client, caplog):
+    """Limits and one-cell ranges reach the API as numeric bounds; a text
+    bound is left out without rejecting the row."""
+    ids = ["LAB-1", "LAB-2", "LAB-3", "LAB-4", "LAB-5"]
+    mock_api_preflight(httpx_mock)
+    mock_patient_lookup(httpx_mock, "MRN-1", "pat-1")
+    mock_ingest_endpoint(httpx_mock, _api_response(ids))
+    mock_transaction(httpx_mock, ["201 Created"] * len(ids))
+
+    outcome = LabIngestionPipeline(client).ingest(
+        [
+            _result(lab_result_id="LAB-1", value="3", unit="mg/L", reference_high="<5"),
+            _result(
+                lab_result_id="LAB-2", value="70", unit="mL/min", reference_low=">60"
+            ),
+            _result(lab_result_id="LAB-3", value="5.2", reference_low="3.5-5.1"),
+            _result(
+                lab_result_id="LAB-4",
+                value="Negatief",
+                unit=None,
+                reference_low="Negatief",
+            ),
+            _result(
+                lab_result_id="LAB-5", value="≤5", unit="mg/L", reference_high="10"
+            ),
+        ]
+    )
+
+    assert outcome.rejected == []
+    assert outcome.accepted == 5
+    rows = {r["lab_result_id"]: r for r in _ingest_request_rows(httpx_mock)}
+    assert rows["LAB-1"]["reference_high"] == 5.0
+    assert "reference_low" not in rows["LAB-1"]
+    assert rows["LAB-2"]["reference_low"] == 60.0
+    assert "reference_high" not in rows["LAB-2"]
+    assert (rows["LAB-3"]["reference_low"], rows["LAB-3"]["reference_high"]) == (
+        3.5,
+        5.1,
+    )
+    assert "reference_low" not in rows["LAB-4"]
+    assert "reference_high" not in rows["LAB-4"]
+    assert rows["LAB-5"]["value"] == "<=5"
+
+    notes = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert notes == [
+        "1 lab result(s): a reference bound is text, not a number, a limit such "
+        "as <5 or a range such as 3.5-5.1, so it is not stored; the result itself is",
+        "  lab_result LAB-4 patient=MRN-1 row=3: reference_low 'Negatief'",
+    ]
+
+
+def test_notes_grouped_for_text_values(httpx_mock, client, caplog):
+    """Values that will be stored as text are reported once per kind, with a
+    count and the first rows — not one line per row."""
+    count = 8
+    ids = [f"LAB-{i}" for i in range(count)]
+    mock_api_preflight(httpx_mock)
+    mock_patient_lookup(httpx_mock, "MRN-1", "pat-1")
+    mock_ingest_endpoint(httpx_mock, _api_response(ids))
+    mock_transaction(httpx_mock, ["201 Created"] * count)
+
+    results = [
+        _result(lab_result_id=f"LAB-{i}", value="Negative", unit="IU/mL")
+        for i in range(count - 2)
+    ]
+    results.append(_result(lab_result_id="LAB-6", value="< 5.0 mmol/L", unit=None))
+    results.append(
+        _result(
+            lab_result_id="LAB-7",
+            value="5.2 H",
+            unit=None,
+            reference_low=3.5,
+            reference_high=5.1,
+        )
+    )
+    outcome = LabIngestionPipeline(client).ingest(results)
+
+    assert outcome.rejected == []
+    notes = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert notes[0].startswith("2 lab result(s): the value is not a plain number")
+    assert notes[1] == "  lab_result LAB-6 patient=MRN-1 row=6: value '< 5.0 mmol/L'"
+    assert notes[2] == "  lab_result LAB-7 patient=MRN-1 row=7: value '5.2 H'"
+    assert notes[3].startswith("6 lab result(s): the value is text, so its unit")
+    assert notes[4] == (
+        "  lab_result LAB-0 patient=MRN-1 row=0: value 'Negative', unit 'IU/mL'"
+    )
+    assert notes[9] == "  ... and 1 more"
+    assert notes[10].startswith("1 lab result(s): the value is text, so its reference")
+    assert notes[11] == (
+        "  lab_result LAB-7 patient=MRN-1 row=7: value '5.2 H', range 3.5..5.1"
+    )
+    assert len(notes) == 12
+
+
+def test_no_notes_for_numbers_or_plain_text(httpx_mock, client, caplog):
+    """A number, a comparator value and an ordinary text result carry no note."""
+    ids = ["LAB-1", "LAB-2", "LAB-3"]
+    mock_api_preflight(httpx_mock)
+    mock_patient_lookup(httpx_mock, "MRN-1", "pat-1")
+    mock_ingest_endpoint(httpx_mock, _api_response(ids))
+    mock_transaction(httpx_mock, ["201 Created"] * 3)
+
+    LabIngestionPipeline(client).ingest(
+        [
+            _result(lab_result_id="LAB-1", reference_low=3.5, reference_high=5.1),
+            _result(lab_result_id="LAB-2", value="<5", reference_high=5.0),
+            _result(lab_result_id="LAB-3", value="No growth", unit=None),
+        ]
+    )
+    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
+
+def test_no_notes_for_rows_rejected_later(httpx_mock, client, caplog):
+    """A row rejected at the reference stage is reported by its rejection only."""
+    mock_api_preflight(httpx_mock)
+    mock_patient_lookup(httpx_mock, "MRN-9", None)
+
+    outcome = LabIngestionPipeline(client).ingest(
+        [_result(patient_identifier="MRN-9", value="Negatief", reference_low="neg")]
+    )
+
+    assert [r.stage for r in outcome.rejected] == ["reference"]
+    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
+
+def test_decimal_bounds_from_a_database_are_numbers():
+    """NUMERIC columns arrive as Decimal; they are numbers, not text."""
+    from decimal import Decimal
+
+    from cavell_client.labs import _content_problem
+
+    result = _result(reference_low=Decimal("3.50"), reference_high=Decimal("5.1"))
+    assert (result.reference_low, result.reference_high) == (3.5, 5.1)
+    assert _content_problem(result) is None
+    assert _result(reference_low=Decimal("NaN")).reference_low is None

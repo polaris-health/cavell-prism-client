@@ -72,11 +72,63 @@ _MAX_ROWS_PER_REQUEST = 5000
 #: local "validation"-stage ones.
 _LAB_RESULT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$")
 
-_BOUND_PLAIN_RE = re.compile(r"^[+-]?\d+(\.\d+)?$")
-# A comma is a decimal separator only when it cannot be a grouping one:
-# float('1,000'.replace(',', '.')) would silently read a thousands-separated
-# bound as 1.0. Mirrors the API's rule for `value`.
-_BOUND_EURO_RE = re.compile(r"^[+-]?\d+,\d{1,2}$")
+# A number as the API reads one. A comma is a decimal separator only when it
+# cannot be a grouping one (one comma, one or two decimals): float('1,000'
+# .replace(',', '.')) would silently read a thousands-separated value as 1.0.
+# Mirrors the API's rule for `value`.
+_NUMBER = r"[+-]?\d+(?:\.\d+|,\d{1,2})?"
+_NUMBER_RE = re.compile(_NUMBER)
+# Digits and separators that do not form such a number ('1,000', '1.234,5',
+# '150 000'): ambiguous, so rejected rather than guessed at.
+_NUMERIC_LOOKALIKE_RE = re.compile(r"[+-]?[\d.,\s]+")
+# The comparators the API reads in `value`.
+_VALUE_COMPARATOR_RE = re.compile(r"^(<=|>=|<|>)\s*")
+# Other spellings of <= and >= found in lab exports: the single-character
+# symbols, the reversed order, and a space inside the pair.
+_ALT_COMPARATOR_RE = re.compile(rf"^(≤|⩽|≥|⩾|=<|=>|<\s+=|>\s+=)\s*({_NUMBER})$")
+_ALT_COMPARATORS = {"≤": "<=", "⩽": "<=", "=<": "<=", "≥": ">=", "⩾": ">=", "=>": ">="}
+# A text value that reads like a measurement: it starts with a comparator, or
+# is a number followed by more text ('5.2 H', '< 5.0 mmol/L').
+_MEASUREMENT_LIKE_RE = re.compile(r"^(?:[<>≤≥⩽⩾]|=[<>])|^[+-]?\d+(?:[.,]\d+)?\s+\S")
+# Reference bounds: a limit ('<5', '>= 60', '≤5') or a range in one cell
+# ('3.5-5.1', '3,5 – 5,1', '-2 - 2').
+_BOUND_LIMIT_RE = re.compile(rf"^(<=|>=|<|>|≤|⩽|≥|⩾|=<|=>)\s*({_NUMBER})$")
+_BOUND_RANGE_RE = re.compile(rf"^({_NUMBER})\s*[-–—]\s*({_NUMBER})$")
+# Numeric-looking bounds none of the above read: ambiguous, like values.
+_BOUND_LOOKALIKE_RE = re.compile(
+    r"[<>≤≥⩽⩾=]*\s*[+-]?[\d.,\s]+(?:[-–—]\s*[+-]?[\d.,\s]+)?"
+)
+
+
+def _to_float(number: str) -> float:
+    """A string matching ``_NUMBER`` as float (its comma is a decimal one)."""
+    return float(number.replace(",", "."))
+
+
+def _normalize_value(text: str) -> str:
+    """``≤5``, ``=<5`` or ``< =5`` as ``<=5`` (and likewise for ``>=``), so
+    the API reads a number with a comparator. Anything else is returned
+    untouched: a text result stays verbatim."""
+    match = _ALT_COMPARATOR_RE.match(text)
+    if match is None:
+        return text
+    spelled = re.sub(r"\s", "", match.group(1))
+    return f"{_ALT_COMPARATORS.get(spelled, spelled)}{match.group(2)}"
+
+
+ValueKind = Literal["number", "ambiguous", "text"]
+
+
+def _value_kind(value: str) -> ValueKind:
+    """How the API reads ``value``: a number (comparator allowed), an
+    ambiguous number it rejects, or text it stores verbatim as valueString.
+    Mirrors the API's own rule."""
+    rest = _VALUE_COMPARATOR_RE.sub("", value, count=1).strip()
+    if _NUMBER_RE.fullmatch(rest):
+        return "number"
+    if rest and _NUMERIC_LOOKALIKE_RE.fullmatch(rest):
+        return "ambiguous"
+    return "text"
 
 
 def _as_text(value: Any) -> str:
@@ -92,8 +144,8 @@ def _as_text(value: Any) -> str:
 
 def _coerce_bound(value: Any) -> float | str | None:
     """A reference bound as float, ``None`` when absent, or the original text
-    when it cannot be read unambiguously (``ingest()`` rejects it with a
-    reason rather than guessing)."""
+    when it is not a plain number — a limit such as ``<5``, a range such as
+    ``3.5-5.1`` or text, which ``ingest()`` reads (see ``_reference_range``)."""
     if value is None:
         return None
     if isinstance(value, bool):
@@ -102,16 +154,170 @@ def _coerce_bound(value: Any) -> float | str | None:
         return value if math.isfinite(value) else None
     if isinstance(value, int):
         return float(value)
-    if not isinstance(value, str):
-        return str(value)
-    text = value.strip()
+    # Database drivers return Decimal (NUMERIC columns), numpy integers and
+    # the like: read as the text a value column would get, then parsed.
+    text = (value if isinstance(value, str) else cell_to_text(value)).strip()
     if not text:
         return None
-    if _BOUND_PLAIN_RE.match(text):
-        return float(text)
-    if _BOUND_EURO_RE.match(text):
-        return float(text.replace(",", "."))
+    if _NUMBER_RE.fullmatch(text):
+        return _to_float(text)
     return text
+
+
+@dataclass(frozen=True)
+class _ReferenceRange:
+    """A row's reference range as sent to the API, read from both columns."""
+
+    low: float | None = None
+    high: float | None = None
+    #: Why the row must be rejected, if it must.
+    problem: str | None = None
+    #: Text bounds that carry no number: not sent, reported as notes.
+    dropped: tuple[str, ...] = ()
+
+
+def _reference_range(result: "LabResult") -> _ReferenceRange:
+    """Read ``reference_low`` / ``reference_high`` together.
+
+    Each column may hold a number, a limit (``<5`` or ``<=5`` is an upper
+    bound and ``>60`` a lower one, whichever column it is in) or a whole range
+    (``3.5-5.1``). Text without a number (``Negatief``) is dropped, not
+    rejected: the result itself is still worth storing. Ambiguous numbers and
+    columns that disagree on a bound reject the row.
+    """
+    bounds: dict[str, float] = {}
+    origin: dict[str, str] = {}
+    dropped: list[str] = []
+    for column in ("reference_low", "reference_high"):
+        raw = getattr(result, column)
+        if raw is None:
+            continue
+        found: dict[str, float] = {}
+        if isinstance(raw, float):
+            found["low" if column == "reference_low" else "high"] = raw
+        elif match := _BOUND_LIMIT_RE.match(raw):
+            side = "high" if match.group(1) in ("<", "<=", "≤", "⩽", "=<") else "low"
+            found[side] = _to_float(match.group(2))
+        elif match := _BOUND_RANGE_RE.match(raw):
+            found["low"] = _to_float(match.group(1))
+            found["high"] = _to_float(match.group(2))
+        elif _BOUND_LOOKALIKE_RE.fullmatch(raw):
+            return _ReferenceRange(
+                problem=(
+                    f"{column} '{raw}' is ambiguous: use a period as the decimal "
+                    "separator and no digit grouping (accepted: a number, a "
+                    "limit such as <5 or >60, or a range such as 3.5-5.1)"
+                )
+            )
+        else:
+            dropped.append(f"{column} '{raw}'")
+            continue
+        for side, value in found.items():
+            if side in bounds and bounds[side] != value:
+                return _ReferenceRange(
+                    problem=(
+                        f"reference_low and reference_high give different "
+                        f"{side} bounds: {origin[side]} and {column} "
+                        f"'{_bound_text(raw)}'"
+                    )
+                )
+            bounds[side] = value
+            origin[side] = f"{column} '{_bound_text(raw)}'"
+    return _ReferenceRange(
+        low=bounds.get("low"), high=bounds.get("high"), dropped=tuple(dropped)
+    )
+
+
+def _bound_text(raw: float | str) -> str:
+    return raw if isinstance(raw, str) else f"{raw:g}"
+
+
+@dataclass(frozen=True)
+class _LabNote:
+    """A row that is sent, but not stored exactly as given."""
+
+    index: int
+    result: "LabResult"
+    kind: str
+    #: The row's own values the note is about.
+    detail: str
+
+
+#: Per note kind, what happened and what to do — logged once per group.
+_NOTE_SUMMARIES: dict[str, str] = {
+    "value_as_text": (
+        "the value is not a plain number, so it is stored as text (valueString) "
+        "without unit, reference range or H/L interpretation. If it is a "
+        "measurement, put only the number in value — optionally with <, <=, > "
+        "or >= — and the unit or flag in their own columns"
+    ),
+    "unit_dropped": (
+        "the value is text, so its unit is not stored (a text result in FHIR "
+        "has no unit)"
+    ),
+    "range_dropped": (
+        "the value is text, so its reference range is not stored (a text "
+        "result cannot be compared against a numeric range)"
+    ),
+    "reference_text": (
+        "a reference bound is text, not a number, a limit such as <5 or a "
+        "range such as 3.5-5.1, so it is not stored; the result itself is"
+    ),
+}
+
+#: Rows named per note kind before the rest are only counted.
+_NOTE_EXAMPLES = 5
+
+
+def _row_notes(index: int, result: "LabResult") -> list[_LabNote]:
+    """What will not be stored exactly as given for a row that is sent."""
+    reference = _reference_range(result)
+    notes = [
+        _LabNote(index, result, "reference_text", text) for text in reference.dropped
+    ]
+    text = str(result.value)
+    if _value_kind(text) != "text":
+        return notes
+    value = f"value '{text}'"
+    if _MEASUREMENT_LIKE_RE.match(text):
+        notes.append(_LabNote(index, result, "value_as_text", value))
+    if result.unit:
+        notes.append(
+            _LabNote(index, result, "unit_dropped", f"{value}, unit '{result.unit}'")
+        )
+    if reference.low is not None or reference.high is not None:
+        bounds = f"{_bound_or_blank(reference.low)}..{_bound_or_blank(reference.high)}"
+        notes.append(
+            _LabNote(index, result, "range_dropped", f"{value}, range {bounds}")
+        )
+    return notes
+
+
+def _bound_or_blank(bound: float | None) -> str:
+    return "" if bound is None else f"{bound:g}"
+
+
+def _log_notes(notes: list[_LabNote], row_of: Callable[[int], int] = int) -> None:
+    """One WARNING per note kind with a count, then the first rows of it.
+
+    Grouped, because a feed that always fills the unit column carries the
+    same note on every qualitative row."""
+    by_kind: dict[str, list[_LabNote]] = defaultdict(list)
+    for note in notes:
+        by_kind[note.kind].append(note)
+    for kind in _NOTE_SUMMARIES:  # a fixed order, most actionable first
+        group = by_kind.get(kind)
+        if not group:
+            continue
+        logger.warning(f"{len(group)} lab result(s): {_NOTE_SUMMARIES[kind]}")
+        for note in group[:_NOTE_EXAMPLES]:
+            r = note.result
+            logger.warning(
+                f"  lab_result {r.lab_result_id} patient={r.patient_identifier} "
+                f"row={row_of(note.index)}: {note.detail}"
+            )
+        if len(group) > _NOTE_EXAMPLES:
+            logger.warning(f"  ... and {len(group) - _NOTE_EXAMPLES} more")
 
 
 #: How many offending items to name before truncating the error message.
@@ -179,8 +385,9 @@ class LabResult:
     Content problems (blank value, malformed datetime) never raise here —
     :meth:`LabIngestionPipeline.ingest` skips and reports them, so one bad CSV
     row cannot sink the batch. Construction only normalizes: strings are
-    stripped, empty optionals become ``None``, and numeric-looking reference
-    bounds are coerced to float (European decimal commas included).
+    stripped, empty optionals become ``None``, a value such as ``≤5`` or
+    ``=<5`` is spelled ``<=5``, and plain-number reference bounds are coerced
+    to float (European decimal commas included).
     """
 
     #: The hospital's patient identifier (MRN, ``urn:cavell:patient``) — NOT a
@@ -188,7 +395,8 @@ class LabResult:
     #: already in the FHIR server.
     patient_identifier: str
     test_name: str
-    #: Result as text: numeric (comparators like ``<5`` allowed) becomes a
+    #: Result as text: numeric (comparators ``<``, ``<=``, ``>``, ``>=``
+    #: allowed, also written ``≤``, ``≥``, ``=<`` or ``=>``) becomes a
     #: valueQuantity server-side, anything else a verbatim valueString.
     #: Dataframe-shaped rows may pass a number; it is normalized to text
     #: (NaN becomes absent, so the row is rejected with a reason).
@@ -208,7 +416,14 @@ class LabResult:
     lab_result_id: str = field(kw_only=True)
     loinc_code: str | None = None
     unit: str | None = None
+    #: Lower bound of the normal range. Either column may also hold a limit
+    #: (``<5`` is an upper bound, ``>60`` a lower one, whichever column it is
+    #: in) or the whole range (``3.5-5.1``). A plain number is coerced to
+    #: float; any other text is kept as given and read by ``ingest()``: text
+    #: without a number (``Negatief``) is not stored but does not reject the
+    #: row, an ambiguous number (``1,000``) does.
     reference_low: float | str | None = None
+    #: Upper bound of the normal range; same forms as ``reference_low``.
     reference_high: float | str | None = None
     #: Your identifier for the visit (``urn:cavell:encounter``) — NOT a FHIR
     #: id. When set it must resolve for this patient or the row is rejected;
@@ -229,6 +444,7 @@ class LabResult:
             "lab_result_id",
         ):
             setattr(self, name, _as_text(getattr(self, name)))
+        self.value = _normalize_value(str(self.value))
         self.status = _as_text(self.status) or "final"
         for name in ("loinc_code", "unit", "encounter_id", "practitioner_id"):
             setattr(self, name, _as_text(getattr(self, name)) or None)
@@ -446,9 +662,8 @@ def _content_problem(result: LabResult) -> str | None:
             "lab_result_id may only contain letters, digits and . _ : / - "
             "(max 200 characters, starting with a letter or digit)"
         )
-    for name in ("reference_low", "reference_high"):
-        if isinstance(getattr(result, name), str):
-            return f"{name} is not numeric: '{getattr(result, name)}'"
+    if problem := _reference_range(result).problem:
+        return problem
     if result.status not in _ALLOWED_STATUSES:
         return f"status must be one of {sorted(_ALLOWED_STATUSES)}: '{result.status}'"
     return None
@@ -506,7 +721,10 @@ class LabIngestionPipeline:
         category — who has to act: ``data`` (fix the row), ``reference``
         (patient/encounter/practitioner not in FHIR), ``prism_rejected`` (the
         API refused the row), ``fhir_rejected`` (your FHIR server refused the
-        bundle) — followed by a summary line.
+        bundle) — followed by a summary line. Rows that are stored, but not
+        exactly as given (a value stored as text, a unit or reference range
+        dropped from a text result, a text reference bound), are logged at
+        WARNING, grouped by kind.
 
         Args:
             results: LabResult objects (see :meth:`LabResult.from_rows`).
@@ -528,7 +746,8 @@ class LabIngestionPipeline:
                 trouble, not bad data.
         """
         reporter = FailureReporter(failures_path)
-        outcome = self._ingest(results)
+        outcome, notes = self._ingest(results)
+        _log_notes(notes)
         reporter.add(outcome.failure_records())
         reporter.log_summary(f"ingest: {outcome}")
         return outcome
@@ -539,8 +758,11 @@ class LabIngestionPipeline:
         *,
         patient_ids: Mapping[str, str] | None = None,
         practitioner_ids: dict[str, str | None] | None = None,
-    ) -> LabIngestionOutcome:
+    ) -> tuple[LabIngestionOutcome, list[_LabNote]]:
         """The body of :meth:`ingest`, without the reporting.
+
+        Returns the outcome and the notes on rows that were not rejected but
+        are not stored exactly as given (indexes relative to ``results``).
 
         ``patient_ids`` (identifier -> FHIR id, from a bulk scan) replaces the
         per-patient FHIR lookup; a patient missing from it is unknown.
@@ -553,6 +775,7 @@ class LabIngestionPipeline:
             self._key_checked = True
 
         rejections: list[LabRejection] = []
+        notes: list[_LabNote] = []
 
         def reject(
             index: int, result: LabResult, reason: str, stage: RejectionStage
@@ -585,6 +808,7 @@ class LabIngestionPipeline:
                 continue
             first_seen[result.lab_result_id] = index
             by_patient[result.patient_identifier].append((index, result))
+            notes.extend(_row_notes(index, result))
 
         # Reference + send + persist, one patient at a time. The practitioner
         # cache is global: practitioners are shared across patients.
@@ -672,10 +896,11 @@ class LabIngestionPipeline:
                     row["loinc_code"] = result.loinc_code
                 if result.unit:
                     row["unit"] = result.unit
-                if result.reference_low is not None:
-                    row["reference_low"] = result.reference_low
-                if result.reference_high is not None:
-                    row["reference_high"] = result.reference_high
+                reference = _reference_range(result)
+                if reference.low is not None:
+                    row["reference_low"] = reference.low
+                if reference.high is not None:
+                    row["reference_high"] = reference.high
                 if encounter_fhir_id:
                     row["encounter_id"] = encounter_fhir_id
                 if practitioner_fhir_id:
@@ -738,12 +963,16 @@ class LabIngestionPipeline:
                 )
 
         rejections.sort(key=lambda r: r.index)
-        return LabIngestionOutcome(
+        # A row rejected after validation (reference, server) is reported by
+        # its rejection; a note on what it would have lost is noise.
+        rejected_at = {r.index for r in rejections}
+        outcome = LabIngestionOutcome(
             total=len(results),
             accepted=accepted,
             rejected=rejections,
             persistence=persistence,
         )
+        return outcome, [n for n in notes if n.index not in rejected_at]
 
     def ingest_from_database(
         self,
@@ -881,9 +1110,10 @@ class LabIngestionPipeline:
                         continue
                     results.append(_lab_from_row(row, flat_columns, defaults))
                     rows_at.append(row_no)
-                outcome = self._ingest(
+                outcome, notes = self._ingest(
                     results, patient_ids=patient_ids, practitioner_ids=practitioner_ids
                 )
+                _log_notes(notes, row_of=rows_at.__getitem__)
                 # Indexes come back chunk-relative; report query-result rows.
                 outcome.rejected = [
                     *conflicts,

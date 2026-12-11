@@ -199,8 +199,8 @@ quantified, interpreted Observation.
 | `collected_datetime` | Yes | `YYYY-MM-DD` or ISO datetime **with an offset** | When the specimen was drawn → `effectiveDateTime`. See [Datetimes](#datetimes-and-timezones) |
 | `loinc_code` | No | LOINC code | Adds a real LOINC coding with the official display. Omit and the code is text-only |
 | `unit` | No | UCUM-style unit | `mmol/L`, `10*9/L`, `g/dL`. Recognized units get a UCUM code; unrecognized ones keep the text you gave without claiming a coding system |
-| `reference_low` | No | Number | Lower bound of the normal range |
-| `reference_high` | No | Number | Upper bound |
+| `reference_low` | No | Number, limit or range | Lower bound of the normal range. See [Reference ranges](#reference-ranges-and-interpretation) |
+| `reference_high` | No | Number, limit or range | Upper bound. Either column may hold `<5`, `>60` or `3.5-5.1` |
 | `encounter_id` | No | Your visit id | Links the result to a stay. **If given it must resolve for that patient or the row is rejected**; if blank the Observation simply has no encounter — which is exactly right for an outpatient or GP draw |
 | `practitioner_id` | No | Your staff id | The performer. Same rule: given means it must resolve |
 | `status` | No | `preliminary`, `final`, `amended`, `cancelled` | Defaults to `final` |
@@ -212,7 +212,7 @@ quantified, interpreted Observation.
 | `lab_result_id` | `identifier[0]` — system `urn:cavell:lab-result` |
 | `test_name` + `loinc_code` | `code` — LOINC coding plus `text`, or text-only |
 | `value` + `unit` | `valueQuantity` (numeric), or `valueString` for a qualitative value — where the unit is dropped |
-| `reference_low` / `reference_high` | `referenceRange[0]` — numeric values only |
+| `reference_low` / `reference_high` | `referenceRange[0]` — numeric bounds only; a text bound such as `Negatief` is left out |
 | derived | `interpretation` — `H`, `L` or `N`; omitted with no bound, a comparator, or a qualitative value |
 | `collected_datetime` | `effectiveDateTime` |
 | `patient_identifier` | `subject` |
@@ -232,8 +232,10 @@ A lab feed is not all numbers, and the SDK does not pretend otherwise.
 |-------|--------|
 | `212`, `11.2`, `-0.3` | `valueQuantity` with the unit |
 | `<5`, `>=60`, `<= 0.01` | `valueQuantity` with a `comparator` — and **no interpretation**, since "below the assay floor" cannot be scored against a range |
+| `≤5`, `≥60`, `=<5`, `=>60`, `< =5` | The same: these spellings are read as `<=` and `>=` |
 | `6,4` | Read as `6.4`. A comma is accepted as a decimal separator only when it cannot be a grouping one |
-| `No growth after 5 days`, `++`, `E. coli >10^5 CFU/mL` | `valueString`, verbatim. A qualitative result is a legitimate result, not a parse failure — reference range and interpretation are skipped |
+| `No growth after 5 days`, `++`, `E. coli >10^5 CFU/mL` | `valueString`, verbatim. A qualitative result is a legitimate result, not a parse failure — unit, reference range and interpretation are skipped |
+| `5.2 H`, `< 5.0 mmol/L` | `valueString`, verbatim, with a [warning](#warnings-stored-but-not-as-given): a number followed by a flag or unit is not a plain number. Put the unit and flag in their own columns |
 | `150,000`, `1 500` | **Rejected as ambiguous.** Digit grouping is never guessed at: `150,000` could be 150.0 or 150000, and reading it wrong is worse than refusing it |
 | blank, or a `NaN` from a dataframe | **Rejected** — a row with no value has nothing to record |
 
@@ -253,8 +255,24 @@ one bound is present, `interpretation` is derived: `H` above the high bound,
 `L` below the low bound, `N` otherwise. Bounds on a qualitative value are
 ignored rather than rejected.
 
-Bounds must be unambiguously numeric. `3,5` is read as `3.5`; `1,000` or
-`see report` rejects the row rather than being guessed at.
+Each bound column accepts the forms lab systems export:
+
+| In either column | Read as |
+|------------------|---------|
+| `3.5`, `3,5` | That column's bound |
+| `<5`, `<=5`, `≤5` | Upper bound 5, **whichever column it is in** |
+| `>60`, `>=60`, `≥60` | Lower bound 60, whichever column it is in |
+| `3.5-5.1`, `3,5 – 5,1`, `-2 - 2` | The whole range: low 3.5, high 5.1 |
+| `Negatief`, `neg`, `see report` | Not a number: **left out, the row is still stored**, with a [warning](#warnings-stored-but-not-as-given) |
+| `1,000`, `1.234,5` | **Rejected as ambiguous**, like a value |
+
+The two columns are combined: `>60` in `reference_low` and `<120` in
+`reference_high` give the range 60–120. When they disagree on a bound —
+`<5` in one column and `10` as the upper bound in the other — the row is
+rejected rather than one of them being picked.
+
+A limit is stored as an inclusive bound, because that is what FHIR's
+`referenceRange` holds: with `<5`, a result of exactly 5 is interpreted `N`.
 
 ### Datetimes and timezones
 
@@ -304,7 +322,8 @@ that catches it.
 |---------------|---------|
 | A required field is blank after normalization | Empty `value`; a pandas `NaN`; a missing MRN |
 | `lab_result_id` does not start with a letter or digit, uses characters outside letters, digits and `. _ : / -`, or exceeds 200 characters | `LAB 1&2` — the id lands in a FHIR query string, where `&` and <code>&#124;</code> would change the query's meaning |
-| `reference_low` / `reference_high` is present but not unambiguously numeric | `1,000`, `see report` |
+| `reference_low` / `reference_high` holds an ambiguous number | `1,000`, `<1,000`, `1.234,5` |
+| `reference_low` and `reference_high` give different values for the same bound | `<5` and `10` (two upper bounds) |
 | `status` is not one of `preliminary`, `final`, `amended`, `cancelled` | `final ` is fine (trimmed); `Final` and `verified` are not |
 | Two rows in the same call share a `lab_result_id` | First occurrence is kept, the rest are rejected |
 
@@ -341,6 +360,7 @@ is simply written without that reference.
 - A missing `loinc_code` → text-only code
 - An unrecognized `unit` → the text is kept, no UCUM coding claimed
 - A missing reference range → no interpretation
+- A text reference bound (`Negatief`) → left out, with a warning
 - A qualitative `value` → `valueString`, unless it is only digits and
   separators (see [Values](#values-numeric-comparator-qualitative))
 - A re-submitted `lab_result_id` → counted as `skipped_existing`
@@ -371,6 +391,30 @@ One failure mode is neither accepted nor rejected: if a FHIR transaction itself
 fails, its rows appear in that bundle's `PersistResult.errors` and
 `outcome.success` is `False`. `accepted` only ever counts rows that actually
 landed.
+
+### Warnings: stored, but not as given
+
+Some rows are accepted but lose part of what they carried. These are logged at
+WARNING on the `cavell_client.labs` logger, grouped by kind: one line saying
+what happened and what to do, then the first five rows (id, patient, row
+number and the values in question), then a count of the rest.
+
+| Warning | Example row | What is stored |
+|---------|-------------|----------------|
+| The value is not a plain number | `5.2 H`, `< 5.0 mmol/L` | The value as text, without unit, range or interpretation |
+| The value is text, so its unit is not stored | `Negative` with unit `IU/mL` | The value as text |
+| The value is text, so its reference range is not stored | `Positive` with range 0–5 | The value as text |
+| A reference bound is text | `Negatief` as `reference_low` | The result, without that bound |
+
+```
+WARNING cavell_client.labs: 2 lab result(s): the value is not a plain number, so it is stored as text (valueString) without unit, reference range or H/L interpretation. If it is a measurement, put only the number in value — optionally with <, <=, > or >= — and the unit or flag in their own columns
+WARNING cavell_client.labs:   lab_result LAB-0412 patient=MRN-20003 row=411: value '5.2 H'
+WARNING cavell_client.labs:   lab_result LAB-0977 patient=MRN-20010 row=976: value '< 5.0 mmol/L'
+```
+
+A warning never rejects a row and is not repeated for a row that is rejected
+later. Rows already stored are not re-sent, so fix the source before the first
+run if you want the value stored differently.
 
 ---
 
