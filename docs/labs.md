@@ -74,6 +74,11 @@ Only the first five mappings are required. Drop any of the rest your export
 does not have — see the [CSV field reference](csv-reference.md#lab-columns) for
 what each column contributes.
 
+If your export writes numbers with a decimal comma (`0,014`) or with
+thousands separators (`150,000`), pass `decimal_separator=","` or `"."` to
+`from_rows` — otherwise such values are rejected as ambiguous rather than
+guessed at. See [Decimal separators](csv-reference.md#decimal-separators).
+
 There is no `seed()` step and no batching decision to make: rows are grouped by
 patient, and a patient with more rows than the API's per-request cap (5,000) is
 chunked automatically.
@@ -201,8 +206,9 @@ for a clinician to review.
 
 See the [CSV field reference](csv-reference.md#lab-columns) for the full field
 table. Construction normalizes only — strings are stripped, blank optionals
-become `None`, numeric-looking bounds are coerced to float (European decimal
-commas included).
+become `None`, `≤5` / `≥60` in `value` are spelled `<=5` / `>=60`, and bounds
+that are numbers are coerced to float (in the format `decimal_separator`
+declares; see [Decimal separators](csv-reference.md#decimal-separators)).
 
 ### LabRejection
 
