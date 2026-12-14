@@ -434,6 +434,16 @@ class DatabaseSource:
                 )
         return resolved
 
+    def _is_numeric_column(self, column: str) -> bool:
+        """Whether the driver returned numbers (int, float, Decimal) for
+        ``column`` — as seen while streaming, from its first non-NULL value."""
+        kind = self._observed_types.get(column)
+        return (
+            kind is not None
+            and issubclass(kind, int | float | decimal.Decimal)
+            and not issubclass(kind, bool)
+        )
+
     def _key_converter(self, column: str) -> Callable[[str], Any]:
         """How to turn a key's text back into the type the driver returned
         for ``column`` (seen while streaming): integer and decimal columns are
