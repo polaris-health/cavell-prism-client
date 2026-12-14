@@ -1,6 +1,7 @@
 """Lab-results ingestion: row building, fail-closed resolution, persistence."""
 
 import json
+from typing import Any
 from urllib.parse import quote
 
 import pytest
@@ -26,7 +27,7 @@ FHIR = "http://localhost:8080/fhir"
 
 
 def _result(**overrides) -> LabResult:
-    base = {
+    base: dict[str, Any] = {
         "patient_identifier": "MRN-1",
         "test_name": "Potassium",
         "value": "4.2",
@@ -398,8 +399,8 @@ def test_row_validation_rejections(httpx_mock, client):
         [
             _result(lab_result_id="LAB-1"),
             _result(lab_result_id="LAB-2", value="   "),
-            # "<5" is an upper bound, and the high column says 10.
-            _result(lab_result_id="LAB-3", reference_low="<5", reference_high="10"),
+            # "<5" is an upper limit: it belongs in reference_high.
+            _result(lab_result_id="LAB-3", reference_low="<5"),
             _result(lab_result_id="LAB-4", status="bogus"),
             _result(lab_result_id="LAB-1", value="9.9"),  # duplicate id
             _result(lab_result_id="LAB 6"),  # space breaks the query string
@@ -419,15 +420,15 @@ def test_row_validation_rejections(httpx_mock, client):
     reasons = [r.reason for r in outcome.rejected]
     assert reasons[0] == "value must be non-empty"
     assert reasons[1] == (
-        "reference_low and reference_high give different high bounds: "
-        "reference_low '<5' and reference_high '10'"
+        "reference_low '<5' is an upper limit, so it belongs in reference_high"
     )
     assert "status must be one of" in reasons[2]
     assert reasons[3] == "duplicate lab_result_id (first used by row 0)"
     assert "lab_result_id may only contain" in reasons[4]
     # '1,000' is ambiguous (1.0 vs 1000) — rejected, never guessed at.
     assert reasons[5].startswith(
-        "reference_high '1,000' is ambiguous: use a period as the decimal separator"
+        "reference_high '1,000' is ambiguous: write numbers with a period as the "
+        "decimal separator"
     )
 
 
@@ -693,30 +694,22 @@ def test_comparator_spellings_normalized(raw, sent):
 @pytest.mark.parametrize(
     ("low", "high", "expected"),
     [
-        # Plain numbers, as before.
+        # Numbers, as before.
         (3.5, 5.1, (3.5, 5.1)),
         ("3,5", "5,1", (3.5, 5.1)),
-        # A limit is a bound on its own side, whichever column it is in.
+        # A limit on its own side: the symbol is dropped, the number kept.
         (None, "<5", (None, 5.0)),
         (None, "<= 5", (None, 5.0)),
         (None, "≤5", (None, 5.0)),
-        ("<5", None, (None, 5.0)),
         (">60", None, (60.0, None)),
-        (None, ">= 60", (60.0, None)),
-        (None, "≥60", (60.0, None)),
+        (">= 60", None, (60.0, None)),
+        ("≥60", None, (60.0, None)),
         ("> 0,5", None, (0.5, None)),
-        # A whole range in one cell.
-        ("3.5-5.1", None, (3.5, 5.1)),
-        (None, "3.5 - 5.1", (3.5, 5.1)),
-        ("3,5–5,1", None, (3.5, 5.1)),
-        ("-2 - 2", None, (-2.0, 2.0)),
-        ("-2--1", None, (-2.0, -1.0)),
-        # Columns that agree are fine.
-        ("3.5-5.1", "5.1", (3.5, 5.1)),
         (">60", "<120", (60.0, 120.0)),
+        ("3.5", "<5", (3.5, 5.0)),
     ],
 )
-def test_reference_range_formats(low, high, expected):
+def test_reference_numbers_and_limits(low, high, expected):
     from cavell_client.labs import _reference_range
 
     reference = _reference_range(_result(reference_low=low, reference_high=high))
@@ -730,14 +723,12 @@ def test_reference_range_formats(low, high, expected):
     [
         ("Negatief", None, ("reference_low 'Negatief'",)),
         (None, "neg", ("reference_high 'neg'",)),
-        (
-            "see report",
-            "<5 mg/L",
-            ("reference_low 'see report'", "reference_high '<5 mg/L'"),
-        ),
+        # A range in one field is not split: it is text.
+        ("3.5-5.1", None, ("reference_low '3.5-5.1'",)),
+        (None, "<5 mg/L", ("reference_high '<5 mg/L'",)),
     ],
 )
-def test_text_reference_bounds_dropped_not_rejected(low, high, dropped):
+def test_text_reference_bound_dropped_not_rejected(low, high, dropped):
     from cavell_client.labs import _content_problem, _reference_range
 
     result = _result(reference_low=low, reference_high=high)
@@ -747,32 +738,185 @@ def test_text_reference_bounds_dropped_not_rejected(low, high, dropped):
     assert _content_problem(result) is None
 
 
-def test_text_bound_keeps_the_other_column():
-    from cavell_client.labs import _reference_range
-
-    reference = _reference_range(_result(reference_low="n.v.t.", reference_high=5.1))
-    assert (reference.low, reference.high) == (None, 5.1)
-    assert reference.dropped == ("reference_low 'n.v.t.'",)
-
-
 @pytest.mark.parametrize(
     ("low", "high", "reason"),
     [
-        ("1,000", None, "reference_low '1,000' is ambiguous"),
+        (
+            "<5",
+            None,
+            "reference_low '<5' is an upper limit, so it belongs in reference_high",
+        ),
+        (
+            None,
+            ">60",
+            "reference_high '>60' is a lower limit, so it belongs in reference_low",
+        ),
+        (
+            "1,000",
+            None,
+            "reference_low '1,000' is ambiguous: write numbers with a period",
+        ),
         (None, "<1,000", "reference_high '<1,000' is ambiguous"),
-        ("1,000-2,000", None, "reference_low '1,000-2,000' is ambiguous"),
         ("1.234,5", None, "reference_low '1.234,5' is ambiguous"),
-        ("<5", "10", "give different high bounds"),
-        ("3.5-5.1", "6", "give different high bounds"),
-        (">60", "3.5-5.1", "give different low bounds"),
+        ("150 000", None, "reference_low '150 000' is ambiguous"),
+        (
+            "Negatief",
+            "neg",
+            "reference_low 'Negatief' and reference_high 'neg': text is accepted "
+            "in only one of reference_low and reference_high",
+        ),
+        ("see report", 5.1, "reference_low 'see report' and reference_high '5.1'"),
+        (0.0, "Negatief", "reference_low '0' and reference_high 'Negatief'"),
     ],
 )
-def test_reference_range_rejections(low, high, reason):
+def test_reference_rejections(low, high, reason):
     from cavell_client.labs import _content_problem
 
     problem = _content_problem(_result(reference_low=low, reference_high=high))
     assert problem is not None
     assert reason in problem
+
+
+# --- decimal_separator ---
+
+
+@pytest.mark.parametrize(
+    ("separator", "value", "sent"),
+    [
+        (",", "0,014", "0.014"),
+        (",", "1.234,5", "1234.5"),
+        (",", "1,000", "1.000"),  # digits kept as written: precision survives
+        (",", "<0,5", "<0.5"),
+        (",", ">= 1.000", ">=1000"),
+        (",", "≤0,014", "<=0.014"),
+        (",", "12", "12"),
+        (",", "Negatief", "Negatief"),
+        (".", "150,000", "150000"),
+        (".", "1,234.5", "1234.5"),
+        (".", "<0.5", "<0.5"),
+        (".", "No growth", "No growth"),
+        # Without a declared separator the value is sent as given; the API
+        # reads '6,4' and rejects '1,000' as ambiguous itself.
+        (None, "6,4", "6,4"),
+        (None, "1,000", "1,000"),
+    ],
+)
+def test_decimal_separator_value_sent(separator, value, sent):
+    from cavell_client.labs import _content_problem, _value_for_api
+
+    result = _result(value=value, decimal_separator=separator)
+    assert _content_problem(result) is None
+    assert _value_for_api(result) == sent
+
+
+@pytest.mark.parametrize(
+    ("separator", "low", "high", "expected"),
+    [
+        (",", "0,010", "0,014", (0.010, 0.014)),
+        (",", "1.000", "1.500,5", (1000.0, 1500.5)),
+        (",", None, "<0,014", (None, 0.014)),
+        (".", "150,000", "450,000", (150000.0, 450000.0)),
+        (".", ">1,000", None, (1000.0, None)),
+    ],
+)
+def test_decimal_separator_bounds(separator, low, high, expected):
+    from cavell_client.labs import _reference_range
+
+    result = _result(
+        reference_low=low, reference_high=high, decimal_separator=separator
+    )
+    reference = _reference_range(result)
+    assert reference.problem is None
+    assert (reference.low, reference.high) == expected
+
+
+@pytest.mark.parametrize(
+    ("separator", "fields", "reason"),
+    [
+        (
+            ",",
+            {"value": "3.5"},
+            "value '3.5' is not a number written with decimal_separator=','",
+        ),
+        (",", {"value": "<3.5"}, "value '<3.5' is not a number written with"),
+        (",", {"value": "1,2,3"}, "value '1,2,3' is not a number written with"),
+        (
+            ".",
+            {"value": "6,4"},
+            "value '6,4' is not a number written with decimal_separator='.'",
+        ),
+        (
+            ",",
+            {"reference_low": "3.5"},
+            "reference_low '3.5' is not a number written with",
+        ),
+        (
+            ".",
+            {"reference_high": "<5,1"},
+            "reference_high '<5,1' is not a number written with",
+        ),
+    ],
+)
+def test_decimal_separator_mismatch_rejected(separator, fields, reason):
+    from cavell_client.labs import _content_problem
+
+    # A whole number, valid in either format, unless the case is the value.
+    fields = {"value": "4", **fields}
+    problem = _content_problem(_result(decimal_separator=separator, **fields))
+    assert problem is not None
+    assert problem.startswith(reason)
+
+
+def test_decimal_separator_leaves_numbers_given_as_numbers_alone():
+    """A float, int or Decimal is a number already, whatever the export's text
+    format: it is sent and stored as that number."""
+    from decimal import Decimal
+
+    from cavell_client.labs import _content_problem, _value_for_api
+
+    for value, sent in [(3.5, "3.5"), (12, "12"), (Decimal("0.0140"), "0.0140")]:
+        result = _result(
+            value=value,
+            reference_low=Decimal("0.010"),
+            reference_high=1.5,
+            decimal_separator=",",
+        )
+        assert _content_problem(result) is None
+        assert _value_for_api(result) == sent
+        assert (result.reference_low, result.reference_high) == (0.010, 1.5)
+
+
+def test_decimal_separator_invalid_raises():
+    with pytest.raises(ValueError, match="decimal_separator must be ',' or '.'"):
+        _result(decimal_separator=";")
+    assert _result(decimal_separator="").decimal_separator is None
+
+
+def test_decimal_separator_as_a_from_rows_default():
+    rows = [
+        {
+            "id": "LAB-1",
+            "mrn": "MRN-1",
+            "test": "Troponin T",
+            "val": "0,014",
+            "hi": "0,014",
+            "at": "2025-03-18",
+        },
+    ]
+    [result] = LabResult.from_rows(
+        rows,
+        columns={
+            "lab_result_id": "id",
+            "patient_identifier": "mrn",
+            "test_name": "test",
+            "value": "val",
+            "reference_high": "hi",
+            "collected_datetime": "at",
+        },
+        decimal_separator=",",
+    )
+    assert result.decimal_separator == ","
+    assert result.reference_high == 0.014
 
 
 @pytest.mark.parametrize(
@@ -813,9 +957,11 @@ def _ingest_request_rows(httpx_mock):
     return json.loads(request.content)["rows"]
 
 
-def test_ingest_sends_parsed_reference_ranges(httpx_mock, client, caplog):
-    """Limits and one-cell ranges reach the API as numeric bounds; a text
-    bound is left out without rejecting the row."""
+def test_ingest_sends_reference_limits_and_declared_decimals(
+    httpx_mock, client, caplog
+):
+    """Limits reach the API as numbers on their own side, declared decimal
+    commas as periods; a text bound is left out without rejecting the row."""
     ids = ["LAB-1", "LAB-2", "LAB-3", "LAB-4", "LAB-5"]
     mock_api_preflight(httpx_mock)
     mock_patient_lookup(httpx_mock, "MRN-1", "pat-1")
@@ -828,7 +974,14 @@ def test_ingest_sends_parsed_reference_ranges(httpx_mock, client, caplog):
             _result(
                 lab_result_id="LAB-2", value="70", unit="mL/min", reference_low=">60"
             ),
-            _result(lab_result_id="LAB-3", value="5.2", reference_low="3.5-5.1"),
+            _result(
+                lab_result_id="LAB-3",
+                test_name="Troponin T",
+                value="0,021",
+                unit="ug/L",
+                reference_high="0,014",
+                decimal_separator=",",
+            ),
             _result(
                 lab_result_id="LAB-4",
                 value="Negatief",
@@ -848,18 +1001,16 @@ def test_ingest_sends_parsed_reference_ranges(httpx_mock, client, caplog):
     assert "reference_low" not in rows["LAB-1"]
     assert rows["LAB-2"]["reference_low"] == 60.0
     assert "reference_high" not in rows["LAB-2"]
-    assert (rows["LAB-3"]["reference_low"], rows["LAB-3"]["reference_high"]) == (
-        3.5,
-        5.1,
-    )
+    assert rows["LAB-3"]["value"] == "0.021"
+    assert rows["LAB-3"]["reference_high"] == 0.014
     assert "reference_low" not in rows["LAB-4"]
     assert "reference_high" not in rows["LAB-4"]
     assert rows["LAB-5"]["value"] == "<=5"
 
     notes = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
     assert notes == [
-        "1 lab result(s): a reference bound is text, not a number, a limit such "
-        "as <5 or a range such as 3.5-5.1, so it is not stored; the result itself is",
+        "1 lab result(s): a reference bound is text, not a number or a limit such "
+        "as <5, so it is not stored; the result itself is",
         "  lab_result LAB-4 patient=MRN-1 row=3: reference_low 'Negatief'",
     ]
 

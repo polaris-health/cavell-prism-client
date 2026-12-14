@@ -29,14 +29,16 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
-- **Reference ranges in the formats lab systems export.** `reference_low` and
-  `reference_high` used to accept only plain numbers, so a row with a range
-  such as `<5`, `>60` or `3.5-5.1` was rejected, losing a valid result. Either
-  column now takes a limit (`<5` or `<=5` is an upper bound, `>60` a lower
-  one, whichever column it is in) or a whole range in one cell. A text bound
-  (`Negatief`) is left out instead of rejecting the row. Ambiguous numbers
-  (`1,000`) and columns that disagree on a bound are still rejected, with a
-  reason that names the accepted forms.
+- **Limits in `reference_low` / `reference_high`.** Both fields used to
+  accept only plain numbers, so a row whose range was exported as `<5` or
+  `>60` was rejected, losing a valid result. A limit on its own side is now
+  read as that bound: `<5` / `<=5` in `reference_high` is an upper bound of 5,
+  `>60` / `>=60` in `reference_low` a lower bound of 60. A limit in the other
+  field (`<5` in `reference_low`) is rejected, rather than stored backwards.
+- **Text in a reference field no longer rejects the row.** A text bound
+  (`Negatief`, `see report`) in one of the two fields, with the other empty,
+  is left out with a warning and the result is stored. Text next to anything
+  in the other field is rejected.
 - Reference bounds read from a database `NUMERIC` / `DECIMAL` column (a
   `Decimal`) were rejected as "not numeric"; they are now read as numbers.
 - **More comparator spellings in `value`.** `≤5`, `≥60`, `=<5`, `=>60` and
@@ -45,6 +47,14 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **`decimal_separator`** on `LabResult` — usually passed once, as
+  `LabResult.from_rows(..., decimal_separator=",")` or
+  `ingest_from_database(..., decimal_separator=",")`. With `","` every comma
+  is decimal and periods group thousands (`0,014`, `1.234,5`); with `"."` the
+  reverse (`150,000`). Such values used to be rejected as ambiguous, and
+  still are without it. A number that does not fit the declared format is
+  rejected; numbers that arrive as numbers (dataframe floats, database
+  `NUMERIC` columns) are used as they are.
 - **Warnings for rows stored differently from how they were given.** A value
   that is not a plain number (`5.2 H`, `< 5.0 mmol/L`), a unit or reference
   range dropped because the value is text, and a text reference bound are

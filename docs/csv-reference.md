@@ -199,8 +199,9 @@ quantified, interpreted Observation.
 | `collected_datetime` | Yes | `YYYY-MM-DD` or ISO datetime **with an offset** | When the specimen was drawn → `effectiveDateTime`. See [Datetimes](#datetimes-and-timezones) |
 | `loinc_code` | No | LOINC code | Adds a real LOINC coding with the official display. Omit and the code is text-only |
 | `unit` | No | UCUM-style unit | `mmol/L`, `10*9/L`, `g/dL`. Recognized units get a UCUM code; unrecognized ones keep the text you gave without claiming a coding system |
-| `reference_low` | No | Number, limit or range | Lower bound of the normal range. See [Reference ranges](#reference-ranges-and-interpretation) |
-| `reference_high` | No | Number, limit or range | Upper bound. Either column may hold `<5`, `>60` or `3.5-5.1` |
+| `reference_low` | No | Number, a lower limit such as `>60`, or text | Lower bound of the normal range. See [Reference ranges](#reference-ranges-and-interpretation) |
+| `reference_high` | No | Number, an upper limit such as `<5`, or text | Upper bound |
+| `decimal_separator` | No | `,` or `.` | How your export writes numbers in `value`, `reference_low` and `reference_high` — usually passed once for the whole feed. See [Decimal separators](#decimal-separators) |
 | `encounter_id` | No | Your visit id | Links the result to a stay. **If given it must resolve for that patient or the row is rejected**; if blank the Observation simply has no encounter — which is exactly right for an outpatient or GP draw |
 | `practitioner_id` | No | Your staff id | The performer. Same rule: given means it must resolve |
 | `status` | No | `preliminary`, `final`, `amended`, `cancelled` | Defaults to `final` |
@@ -233,10 +234,10 @@ A lab feed is not all numbers, and the SDK does not pretend otherwise.
 | `212`, `11.2`, `-0.3` | `valueQuantity` with the unit |
 | `<5`, `>=60`, `<= 0.01` | `valueQuantity` with a `comparator` — and **no interpretation**, since "below the assay floor" cannot be scored against a range |
 | `≤5`, `≥60`, `=<5`, `=>60`, `< =5` | The same: these spellings are read as `<=` and `>=` |
-| `6,4` | Read as `6.4`. A comma is accepted as a decimal separator only when it cannot be a grouping one |
+| `6,4` | Read as `6.4`. Without a [`decimal_separator`](#decimal-separators), a comma is a decimal separator only when it cannot be a grouping one |
 | `No growth after 5 days`, `++`, `E. coli >10^5 CFU/mL` | `valueString`, verbatim. A qualitative result is a legitimate result, not a parse failure — unit, reference range and interpretation are skipped |
 | `5.2 H`, `< 5.0 mmol/L` | `valueString`, verbatim, with a [warning](#warnings-stored-but-not-as-given): a number followed by a flag or unit is not a plain number. Put the unit and flag in their own columns |
-| `150,000`, `1 500` | **Rejected as ambiguous.** Digit grouping is never guessed at: `150,000` could be 150.0 or 150000, and reading it wrong is worse than refusing it |
+| `150,000`, `0,014`, `1 500` | **Rejected as ambiguous** unless you declare a [`decimal_separator`](#decimal-separators). Digit grouping is never guessed at: `150,000` could be 150.0 or 150000, and reading it wrong is worse than refusing it |
 | blank, or a `NaN` from a dataframe | **Rejected** — a row with no value has nothing to record |
 
 ### Units and UCUM
@@ -255,24 +256,47 @@ one bound is present, `interpretation` is derived: `H` above the high bound,
 `L` below the low bound, `N` otherwise. Bounds on a qualitative value are
 ignored rather than rejected.
 
-Each bound column accepts the forms lab systems export:
+Each field holds one bound: a number, a limit on its own side, or text.
 
-| In either column | Read as |
-|------------------|---------|
-| `3.5`, `3,5` | That column's bound |
-| `<5`, `<=5`, `≤5` | Upper bound 5, **whichever column it is in** |
-| `>60`, `>=60`, `≥60` | Lower bound 60, whichever column it is in |
-| `3.5-5.1`, `3,5 – 5,1`, `-2 - 2` | The whole range: low 3.5, high 5.1 |
-| `Negatief`, `neg`, `see report` | Not a number: **left out, the row is still stored**, with a [warning](#warnings-stored-but-not-as-given) |
-| `1,000`, `1.234,5` | **Rejected as ambiguous**, like a value |
+| `reference_low` | `reference_high` | Result |
+|-----------------|------------------|--------|
+| `3.5` | `5.1` | Range 3.5–5.1 |
+| `>60`, `>=60`, `≥60` | | Lower bound 60: the symbol is dropped, the number kept |
+| | `<5`, `<=5`, `≤5` | Upper bound 5 |
+| `<5` | | **Rejected**: an upper limit belongs in `reference_high` |
+| | `>60` | **Rejected**: a lower limit belongs in `reference_low` |
+| `Negatief`, `3.5-5.1`, `see report` | | Text: **not stored, the row still is**, with a [warning](#warnings-stored-but-not-as-given) |
+| `Negatief` | `neg` (or any number) | **Rejected**: text is accepted in only one of the two fields, with the other left empty |
+| `1,000`, `1.234,5` | | **Rejected as ambiguous**, like a value — unless you declare a [`decimal_separator`](#decimal-separators) |
 
-The two columns are combined: `>60` in `reference_low` and `<120` in
-`reference_high` give the range 60–120. When they disagree on a bound —
-`<5` in one column and `10` as the upper bound in the other — the row is
-rejected rather than one of them being picked.
+A range in one field (`3.5-5.1`) is text, not split: give the low and high in
+their own fields to get a numeric range and an interpretation. A limit is
+stored as an inclusive bound, because that is what FHIR's `referenceRange`
+holds: with `<5`, a result of exactly 5 is interpreted `N`.
 
-A limit is stored as an inclusive bound, because that is what FHIR's
-`referenceRange` holds: with `<5`, a result of exactly 5 is interpreted `N`.
+### Decimal separators
+
+By default the SDK reads a period as the decimal separator and refuses to
+guess at anything ambiguous: `6,4` is clearly 6.4, but `0,014` could be 0.014
+or 14, and `1,000` 1.0 or 1000. If your export writes numbers one fixed way,
+say so once and those values are read instead of rejected:
+
+```python
+results = LabResult.from_rows(rows, columns, decimal_separator=",")
+# or, for a table: pipeline.ingest_from_database(source, decimal_separator=",")
+```
+
+| `decimal_separator` | Decimal | Thousands | Read as |
+|---------------------|---------|-----------|---------|
+| not given | `.` (and `,` with 1–2 decimals) | none | `6,4` → 6.4; `0,014` and `1,000` rejected |
+| `","` | `,` | `.` | `0,014` → 0.014, `1.234,5` → 1234.5, `1,000` → 1.0 |
+| `"."` | `.` | `,` | `150,000` → 150000, `1,234.5` → 1234.5 |
+
+It applies to `value`, `reference_low` and `reference_high`, comparators
+included (`<0,5` → `<0.5`). A number that does not fit the declared format —
+`3.5` with `","` — rejects the row rather than being read the other way.
+Numbers your rows already carry as numbers (a float from a dataframe, a
+database `NUMERIC` column) are not text and are used as they are.
 
 ### Datetimes and timezones
 
@@ -322,8 +346,10 @@ that catches it.
 |---------------|---------|
 | A required field is blank after normalization | Empty `value`; a pandas `NaN`; a missing MRN |
 | `lab_result_id` does not start with a letter or digit, uses characters outside letters, digits and `. _ : / -`, or exceeds 200 characters | `LAB 1&2` — the id lands in a FHIR query string, where `&` and <code>&#124;</code> would change the query's meaning |
-| `reference_low` / `reference_high` holds an ambiguous number | `1,000`, `<1,000`, `1.234,5` |
-| `reference_low` and `reference_high` give different values for the same bound | `<5` and `10` (two upper bounds) |
+| `reference_low` / `reference_high` holds an ambiguous number (no `decimal_separator`) | `1,000`, `<1,000`, `1.234,5` |
+| A limit is in the wrong field | `<5` in `reference_low`, `>60` in `reference_high` |
+| Text in one reference field and anything in the other | `Negatief` and `neg`; `see report` and `5.1` |
+| A number does not fit the declared `decimal_separator` | `3.5` with `","`; `6,4` with `"."` |
 | `status` is not one of `preliminary`, `final`, `amended`, `cancelled` | `final ` is fine (trimmed); `Final` and `verified` are not |
 | Two rows in the same call share a `lab_result_id` | First occurrence is kept, the rest are rejected |
 
@@ -360,7 +386,7 @@ is simply written without that reference.
 - A missing `loinc_code` → text-only code
 - An unrecognized `unit` → the text is kept, no UCUM coding claimed
 - A missing reference range → no interpretation
-- A text reference bound (`Negatief`) → left out, with a warning
+- A text reference bound (`Negatief`) in one field, the other empty → left out, with a warning
 - A qualitative `value` → `valueString`, unless it is only digits and
   separators (see [Values](#values-numeric-comparator-qualitative))
 - A re-submitted `lab_result_id` → counted as `skipped_existing`

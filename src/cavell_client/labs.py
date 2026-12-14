@@ -14,6 +14,7 @@ bundle entries are conditional creates on each row's ``urn:cavell:lab-result``
 identifier, so re-running a feed is idempotent by construction.
 """
 
+import decimal
 import logging
 import math
 import os
@@ -72,37 +73,59 @@ _MAX_ROWS_PER_REQUEST = 5000
 #: local "validation"-stage ones.
 _LAB_RESULT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$")
 
-# A number as the API reads one. A comma is a decimal separator only when it
-# cannot be a grouping one (one comma, one or two decimals): float('1,000'
-# .replace(',', '.')) would silently read a thousands-separated value as 1.0.
-# Mirrors the API's rule for `value`.
+# A number as the API reads one when no decimal separator is declared. A comma
+# is a decimal separator only when it cannot be a grouping one (one comma, one
+# or two decimals): float('1,000'.replace(',', '.')) would silently read a
+# thousands-separated value as 1.0. Mirrors the API's rule for `value`.
 _NUMBER = r"[+-]?\d+(?:\.\d+|,\d{1,2})?"
 _NUMBER_RE = re.compile(_NUMBER)
-# Digits and separators that do not form such a number ('1,000', '1.234,5',
-# '150 000'): ambiguous, so rejected rather than guessed at.
+# With a declared decimal separator every one of them is decimal, and the
+# other character may only group digits in threes: '1.234,5' with ',' and
+# '1,234.5' with '.'.
+_DECLARED_NUMBER_RE: dict[str, re.Pattern[str]] = {
+    ",": re.compile(r"[+-]?(?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d+)?"),
+    ".": re.compile(r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"),
+}
+DecimalSeparator = Literal[",", "."]
+# Digits and separators that do not form a number in the format in force
+# ('1,000' or '0,014' by default): rejected rather than guessed at.
 _NUMERIC_LOOKALIKE_RE = re.compile(r"[+-]?[\d.,\s]+")
 # The comparators the API reads in `value`.
 _VALUE_COMPARATOR_RE = re.compile(r"^(<=|>=|<|>)\s*")
 # Other spellings of <= and >= found in lab exports: the single-character
 # symbols, the reversed order, and a space inside the pair.
-_ALT_COMPARATOR_RE = re.compile(rf"^(≤|⩽|≥|⩾|=<|=>|<\s+=|>\s+=)\s*({_NUMBER})$")
+_ALT_COMPARATOR_RE = re.compile(r"^(≤|⩽|≥|⩾|=<|=>|<\s+=|>\s+=)\s*([+-]?\d[\d.,]*)$")
 _ALT_COMPARATORS = {"≤": "<=", "⩽": "<=", "=<": "<=", "≥": ">=", "⩾": ">=", "=>": ">="}
 # A text value that reads like a measurement: it starts with a comparator, or
 # is a number followed by more text ('5.2 H', '< 5.0 mmol/L').
 _MEASUREMENT_LIKE_RE = re.compile(r"^(?:[<>≤≥⩽⩾]|=[<>])|^[+-]?\d+(?:[.,]\d+)?\s+\S")
-# Reference bounds: a limit ('<5', '>= 60', '≤5') or a range in one cell
-# ('3.5-5.1', '3,5 – 5,1', '-2 - 2').
-_BOUND_LIMIT_RE = re.compile(rf"^(<=|>=|<|>|≤|⩽|≥|⩾|=<|=>)\s*({_NUMBER})$")
-_BOUND_RANGE_RE = re.compile(rf"^({_NUMBER})\s*[-–—]\s*({_NUMBER})$")
-# Numeric-looking bounds none of the above read: ambiguous, like values.
-_BOUND_LOOKALIKE_RE = re.compile(
-    r"[<>≤≥⩽⩾=]*\s*[+-]?[\d.,\s]+(?:[-–—]\s*[+-]?[\d.,\s]+)?"
-)
+# A reference bound written as a limit: '<5', '<= 5', '≥60'.
+_BOUND_LIMIT_RE = re.compile(r"^(<=|>=|<|>|≤|⩽|≥|⩾|=<|=>)\s*(.+)$")
+_UPPER_LIMITS = frozenset({"<", "<=", "≤", "⩽", "=<"})
 
 
-def _to_float(number: str) -> float:
-    """A string matching ``_NUMBER`` as float (its comma is a decimal one)."""
-    return float(number.replace(",", "."))
+def _canonical_number(text: str, separator: DecimalSeparator | None) -> str | None:
+    """``text`` as a plain number — period decimal, no grouping, the digits as
+    written, so "7.0" keeps its precision — or None when it is not a number
+    in that format."""
+    if separator is None:
+        return text.replace(",", ".") if _NUMBER_RE.fullmatch(text) else None
+    if not _DECLARED_NUMBER_RE[separator].fullmatch(text):
+        return None
+    grouping = "." if separator == "," else ","
+    return text.replace(grouping, "").replace(separator, ".")
+
+
+def _format_problem(name: str, raw: str, separator: DecimalSeparator | None) -> str:
+    if separator is None:
+        return (
+            f"{name} '{raw}' is ambiguous: write numbers with a period as the "
+            "decimal separator and no digit grouping, or pass "
+            "decimal_separator=',' or '.' to say how your export writes them"
+        )
+    return (
+        f"{name} '{raw}' is not a number written with decimal_separator='{separator}'"
+    )
 
 
 def _normalize_value(text: str) -> str:
@@ -116,6 +139,37 @@ def _normalize_value(text: str) -> str:
     return f"{_ALT_COMPARATORS.get(spelled, spelled)}{match.group(2)}"
 
 
+def _split_comparator(value: str) -> tuple[str, str]:
+    match = _VALUE_COMPARATOR_RE.match(value)
+    if match is None:
+        return "", value
+    return match.group(1), value[match.end() :].strip()
+
+
+def _value_for_api(result: "LabResult") -> str:
+    """``value`` as sent. With a declared decimal separator a number (comparator
+    allowed) is rewritten with a period and no grouping; otherwise it is sent
+    as given and the API applies its own rule."""
+    if result.decimal_separator is None:
+        return str(result.value)
+    comparator, rest = _split_comparator(str(result.value))
+    canonical = _canonical_number(rest, result.decimal_separator)
+    return str(result.value) if canonical is None else f"{comparator}{canonical}"
+
+
+def _value_problem(result: "LabResult") -> str | None:
+    """A numeric-looking value that does not fit the declared separator.
+    Without one, the API judges ambiguity itself."""
+    if result.decimal_separator is None:
+        return None
+    _, rest = _split_comparator(str(result.value))
+    if _canonical_number(rest, result.decimal_separator) is None and (
+        rest and _NUMERIC_LOOKALIKE_RE.fullmatch(rest)
+    ):
+        return _format_problem("value", str(result.value), result.decimal_separator)
+    return None
+
+
 ValueKind = Literal["number", "ambiguous", "text"]
 
 
@@ -123,7 +177,7 @@ def _value_kind(value: str) -> ValueKind:
     """How the API reads ``value``: a number (comparator allowed), an
     ambiguous number it rejects, or text it stores verbatim as valueString.
     Mirrors the API's own rule."""
-    rest = _VALUE_COMPARATOR_RE.sub("", value, count=1).strip()
+    _, rest = _split_comparator(value)
     if _NUMBER_RE.fullmatch(rest):
         return "number"
     if rest and _NUMERIC_LOOKALIKE_RE.fullmatch(rest):
@@ -142,10 +196,13 @@ def _as_text(value: Any) -> str:
     return cell_to_text(value).strip()
 
 
-def _coerce_bound(value: Any) -> float | str | None:
-    """A reference bound as float, ``None`` when absent, or the original text
-    when it is not a plain number — a limit such as ``<5``, a range such as
-    ``3.5-5.1`` or text, which ``ingest()`` reads (see ``_reference_range``)."""
+def _coerce_bound(
+    value: Any, separator: DecimalSeparator | None = None
+) -> float | str | None:
+    """A reference bound as float, ``None`` when absent, or the text as given
+    when it is not a number in the format in force — a limit such as ``<5``,
+    text, or a malformed number, which ``ingest()`` reads (see
+    ``_reference_range``)."""
     if value is None:
         return None
     if isinstance(value, bool):
@@ -154,77 +211,78 @@ def _coerce_bound(value: Any) -> float | str | None:
         return value if math.isfinite(value) else None
     if isinstance(value, int):
         return float(value)
-    # Database drivers return Decimal (NUMERIC columns), numpy integers and
-    # the like: read as the text a value column would get, then parsed.
-    text = (value if isinstance(value, str) else cell_to_text(value)).strip()
+    if not isinstance(value, str):
+        # Database drivers return Decimal (NUMERIC columns), numpy integers
+        # and the like: numbers already, whose text uses a period.
+        value, separator = cell_to_text(value), None
+    text = value.strip()
     if not text:
         return None
-    if _NUMBER_RE.fullmatch(text):
-        return _to_float(text)
-    return text
+    canonical = _canonical_number(text, separator)
+    return float(canonical) if canonical is not None else text
 
 
 @dataclass(frozen=True)
 class _ReferenceRange:
-    """A row's reference range as sent to the API, read from both columns."""
+    """A row's reference range as sent to the API, read from both fields."""
 
     low: float | None = None
     high: float | None = None
     #: Why the row must be rejected, if it must.
     problem: str | None = None
-    #: Text bounds that carry no number: not sent, reported as notes.
+    #: Text bounds: not sent (the API takes numbers), reported as notes.
     dropped: tuple[str, ...] = ()
 
 
 def _reference_range(result: "LabResult") -> _ReferenceRange:
-    """Read ``reference_low`` / ``reference_high`` together.
+    """Read ``reference_low`` / ``reference_high``.
 
-    Each column may hold a number, a limit (``<5`` or ``<=5`` is an upper
-    bound and ``>60`` a lower one, whichever column it is in) or a whole range
-    (``3.5-5.1``). Text without a number (``Negatief``) is dropped, not
-    rejected: the result itself is still worth storing. Ambiguous numbers and
-    columns that disagree on a bound reject the row.
+    Each field holds a number, a limit on its own side (``<5`` in
+    ``reference_high``, ``>60`` in ``reference_low``: the symbol is dropped,
+    the number kept), or text. A limit in the wrong field, a malformed number
+    and text next to anything in the other field reject the row; text alone
+    is not sent, but does not reject the row either.
     """
+    separator = result.decimal_separator
     bounds: dict[str, float] = {}
-    origin: dict[str, str] = {}
-    dropped: list[str] = []
-    for column in ("reference_low", "reference_high"):
-        raw = getattr(result, column)
+    given: list[str] = []
+    texts: list[str] = []
+    for name, side in (("reference_low", "low"), ("reference_high", "high")):
+        raw = getattr(result, name)
         if raw is None:
             continue
-        found: dict[str, float] = {}
+        given.append(f"{name} '{_bound_text(raw)}'")
         if isinstance(raw, float):
-            found["low" if column == "reference_low" else "high"] = raw
-        elif match := _BOUND_LIMIT_RE.match(raw):
-            side = "high" if match.group(1) in ("<", "<=", "≤", "⩽", "=<") else "low"
-            found[side] = _to_float(match.group(2))
-        elif match := _BOUND_RANGE_RE.match(raw):
-            found["low"] = _to_float(match.group(1))
-            found["high"] = _to_float(match.group(2))
-        elif _BOUND_LOOKALIKE_RE.fullmatch(raw):
-            return _ReferenceRange(
-                problem=(
-                    f"{column} '{raw}' is ambiguous: use a period as the decimal "
-                    "separator and no digit grouping (accepted: a number, a "
-                    "limit such as <5 or >60, or a range such as 3.5-5.1)"
-                )
-            )
-        else:
-            dropped.append(f"{column} '{raw}'")
+            bounds[side] = raw
             continue
-        for side, value in found.items():
-            if side in bounds and bounds[side] != value:
-                return _ReferenceRange(
-                    problem=(
-                        f"reference_low and reference_high give different "
-                        f"{side} bounds: {origin[side]} and {column} "
-                        f"'{_bound_text(raw)}'"
+        number = raw
+        if match := _BOUND_LIMIT_RE.match(raw):
+            number = match.group(2).strip()
+            canonical = _canonical_number(number, separator)
+            if canonical is not None:
+                upper = match.group(1) in _UPPER_LIMITS
+                if upper != (side == "high"):
+                    kind, home = (
+                        ("an upper", "reference_high")
+                        if upper
+                        else ("a lower", "reference_low")
                     )
-                )
-            bounds[side] = value
-            origin[side] = f"{column} '{_bound_text(raw)}'"
+                    problem = f"{name} '{raw}' is {kind} limit, so it belongs in {home}"
+                    return _ReferenceRange(problem=problem)
+                bounds[side] = float(canonical)
+                continue
+        if _NUMERIC_LOOKALIKE_RE.fullmatch(number):
+            return _ReferenceRange(problem=_format_problem(name, raw, separator))
+        texts.append(f"{name} '{raw}'")
+    if texts and len(given) > 1:
+        return _ReferenceRange(
+            problem=(
+                f"{' and '.join(given)}: text is accepted in only one of "
+                "reference_low and reference_high, with the other left empty"
+            )
+        )
     return _ReferenceRange(
-        low=bounds.get("low"), high=bounds.get("high"), dropped=tuple(dropped)
+        low=bounds.get("low"), high=bounds.get("high"), dropped=tuple(texts)
     )
 
 
@@ -260,8 +318,8 @@ _NOTE_SUMMARIES: dict[str, str] = {
         "result cannot be compared against a numeric range)"
     ),
     "reference_text": (
-        "a reference bound is text, not a number, a limit such as <5 or a "
-        "range such as 3.5-5.1, so it is not stored; the result itself is"
+        "a reference bound is text, not a number or a limit such as <5, so it "
+        "is not stored; the result itself is"
     ),
 }
 
@@ -276,7 +334,7 @@ def _row_notes(index: int, result: "LabResult") -> list[_LabNote]:
         _LabNote(index, result, "reference_text", text) for text in reference.dropped
     ]
     text = str(result.value)
-    if _value_kind(text) != "text":
+    if _value_kind(_value_for_api(result)) != "text":
         return notes
     value = f"value '{text}'"
     if _MEASUREMENT_LIKE_RE.match(text):
@@ -386,8 +444,9 @@ class LabResult:
     :meth:`LabIngestionPipeline.ingest` skips and reports them, so one bad CSV
     row cannot sink the batch. Construction only normalizes: strings are
     stripped, empty optionals become ``None``, a value such as ``≤5`` or
-    ``=<5`` is spelled ``<=5``, and plain-number reference bounds are coerced
-    to float (European decimal commas included).
+    ``=<5`` is spelled ``<=5``, and reference bounds that are numbers are
+    coerced to float. Only an invalid ``decimal_separator`` raises (it is
+    configuration, not content).
     """
 
     #: The hospital's patient identifier (MRN, ``urn:cavell:patient``) — NOT a
@@ -398,6 +457,7 @@ class LabResult:
     #: Result as text: numeric (comparators ``<``, ``<=``, ``>``, ``>=``
     #: allowed, also written ``≤``, ``≥``, ``=<`` or ``=>``) becomes a
     #: valueQuantity server-side, anything else a verbatim valueString.
+    #: How a number is written: see ``decimal_separator``.
     #: Dataframe-shaped rows may pass a number; it is normalized to text
     #: (NaN becomes absent, so the row is rejected with a reason).
     value: str | float | int
@@ -416,14 +476,16 @@ class LabResult:
     lab_result_id: str = field(kw_only=True)
     loinc_code: str | None = None
     unit: str | None = None
-    #: Lower bound of the normal range. Either column may also hold a limit
-    #: (``<5`` is an upper bound, ``>60`` a lower one, whichever column it is
-    #: in) or the whole range (``3.5-5.1``). A plain number is coerced to
-    #: float; any other text is kept as given and read by ``ingest()``: text
-    #: without a number (``Negatief``) is not stored but does not reject the
-    #: row, an ambiguous number (``1,000``) does.
+    #: Lower bound of the normal range: a number, or a lower limit such as
+    #: ``>60`` or ``>=60`` (the symbol is dropped, the number kept). A number
+    #: is coerced to float; anything else is kept as given and read by
+    #: ``ingest()``, which rejects an upper limit here (``<5`` belongs in
+    #: ``reference_high``) and a malformed number. Text (``Negatief``) is
+    #: accepted in only one of the two fields; it is not stored yet, but does
+    #: not reject the row.
     reference_low: float | str | None = None
-    #: Upper bound of the normal range; same forms as ``reference_low``.
+    #: Upper bound of the normal range: a number, or an upper limit such as
+    #: ``<5`` or ``<=5``. Same rules as ``reference_low``, mirrored.
     reference_high: float | str | None = None
     #: Your identifier for the visit (``urn:cavell:encounter``) — NOT a FHIR
     #: id. When set it must resolve for this patient or the row is rejected;
@@ -434,8 +496,25 @@ class LabResult:
     #: ``encounter_id``: present means it must resolve.
     practitioner_id: str | None = None
     status: str = "final"
+    #: How your export writes numbers in ``value``, ``reference_low`` and
+    #: ``reference_high``. ``None`` (the default) reads a period as the
+    #: decimal separator, and a comma only when it cannot be a grouping one
+    #: (``6,4``); anything else that looks numeric (``1,000``, ``0,014``) is
+    #: rejected as ambiguous. ``","`` reads every comma as decimal and allows
+    #: periods only as thousands separators (``0,014``, ``1.234,5``); ``"."``
+    #: is the reverse (``1,234.5``, ``150,000``). Numbers passed as numbers
+    #: (int, float, Decimal) are unaffected. Usually given once for a whole
+    #: feed: ``LabResult.from_rows(rows, columns, decimal_separator=",")``.
+    decimal_separator: DecimalSeparator | None = None
 
     def __post_init__(self) -> None:
+        separator = _as_text(self.decimal_separator) or None
+        if separator not in (None, ",", "."):
+            raise ValueError(
+                f"decimal_separator must be ',' or '.', got {self.decimal_separator!r}"
+            )
+        self.decimal_separator = separator
+        given_value = self.value
         for name in (
             "patient_identifier",
             "test_name",
@@ -444,12 +523,22 @@ class LabResult:
             "lab_result_id",
         ):
             setattr(self, name, _as_text(getattr(self, name)))
+        if (
+            self.decimal_separator == ","
+            and self.value
+            and not isinstance(given_value, str | bool)
+        ):
+            # A number given as a number: written as the declared format
+            # reads it, so it is sent back unchanged.
+            self.value = str(self.value).replace(".", ",")
         self.value = _normalize_value(str(self.value))
         self.status = _as_text(self.status) or "final"
         for name in ("loinc_code", "unit", "encounter_id", "practitioner_id"):
             setattr(self, name, _as_text(getattr(self, name)) or None)
         for name in ("reference_low", "reference_high"):
-            setattr(self, name, _coerce_bound(getattr(self, name)))
+            setattr(
+                self, name, _coerce_bound(getattr(self, name), self.decimal_separator)
+            )
 
     @classmethod
     def from_rows(
@@ -481,6 +570,30 @@ class LabResult:
         _validate_columns(flat_columns, rows)
 
         return [_lab_from_row(row, flat_columns, defaults) for row in rows]
+
+
+#: LabResult fields that carry a number.
+_NUMBER_FIELDS = ("value", "reference_low", "reference_high")
+
+
+def _typed_numbers(
+    row: Mapping[str, str], columns: list[str], source: "DatabaseSource"
+) -> Mapping[str, Any]:
+    """The database layer hands rows over as text, so a NUMERIC column's
+    ``12.5`` would be read like a text column's — and with
+    ``decimal_separator=","`` rejected. A column the driver returned numbers
+    for is turned back into Decimal, which is read as the number it is."""
+    numeric = [c for c in columns if source._is_numeric_column(c)]
+    if not numeric:
+        return row
+    typed: dict[str, Any] = dict(row)
+    for column in numeric:
+        if text := typed.get(column):
+            try:
+                typed[column] = decimal.Decimal(text)
+            except decimal.InvalidOperation:
+                pass  # a mixed column (SQLite): this cell is text
+    return typed
 
 
 def _lab_from_row(
@@ -662,6 +775,8 @@ def _content_problem(result: LabResult) -> str | None:
             "lab_result_id may only contain letters, digits and . _ : / - "
             "(max 200 characters, starting with a letter or digit)"
         )
+    if problem := _value_problem(result):
+        return problem
     if problem := _reference_range(result).problem:
         return problem
     if result.status not in _ALLOWED_STATUSES:
@@ -888,7 +1003,7 @@ class LabIngestionPipeline:
                 row: dict[str, Any] = {
                     "lab_result_id": result.lab_result_id,
                     "test_name": result.test_name,
-                    "value": result.value,
+                    "value": _value_for_api(result),
                     "collected_datetime": result.collected_datetime,
                     "status": result.status,
                 }
@@ -1038,6 +1153,9 @@ class LabIngestionPipeline:
         flat_columns = _check_lab_columns(columns, defaults)
         _forbid_key_defaults(defaults, ("patient_identifier", "lab_result_id"))
         _require_available_columns(flat_columns, set(available))
+        number_columns = [
+            column for name, column in flat_columns.items() if name in _NUMBER_FIELDS
+        ]
         key_columns = (
             flat_columns["patient_identifier"],
             flat_columns["lab_result_id"],
@@ -1108,6 +1226,7 @@ class LabIngestionPipeline:
                             )
                         )
                         continue
+                    row = _typed_numbers(row, number_columns, source)
                     results.append(_lab_from_row(row, flat_columns, defaults))
                     rows_at.append(row_no)
                 outcome, notes = self._ingest(

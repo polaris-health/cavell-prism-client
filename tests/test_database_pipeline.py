@@ -441,6 +441,24 @@ class TestLabsFromDatabase:
             "  lab_result L7 patient=MRN-2 row=6: value 'Negatief', unit 'IU/mL'",
         ]
 
+    def test_decimal_separator_default_keeps_numeric_columns(self, client, lab_conn):
+        """decimal_separator applies to text: a NUMERIC column's floats are
+        sent as the numbers they are, a text column's decimal commas as
+        periods."""
+        lab_conn.execute(
+            "INSERT INTO labs VALUES "
+            "('L7', 'MRN-2', 'Troponin T', '0,021', 'ug/L', '2024-01-13')"
+        )
+        _seed_lab_patients(client, "MRN-1", "MRN-2")
+        self._ingest(client, lab_conn, decimal_separator=",")
+        sent = {
+            row["lab_result_id"]: row["value"]
+            for request in client._api.lab_requests
+            for row in request
+        }
+        assert sent["L1"] == "12.5"
+        assert sent["L7"] == "0.021"
+
     def test_rerun_sends_nothing_already_ingested(self, client, lab_conn):
         _seed_lab_patients(client, "MRN-1", "MRN-2")
         self._ingest(client, lab_conn)
