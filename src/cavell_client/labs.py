@@ -29,7 +29,7 @@ import httpx
 
 from cavell_client.api import CavellAPI
 from cavell_client.database import UnreadableRow, cell_to_text
-from cavell_client.fhir import FHIRClient
+from cavell_client.fhir import LAB_RESULT_IDENTIFIER_SYSTEM, FHIRClient
 from cavell_client.ingestion import (
     _forbid_key_defaults,
     _require_available_columns,
@@ -83,8 +83,10 @@ _NUMBER_RE = re.compile(_NUMBER)
 # other character may only group digits in threes: '1.234,5' with ',' and
 # '1,234.5' with '.'.
 _DECLARED_NUMBER_RE: dict[str, re.Pattern[str]] = {
-    ",": re.compile(r"[+-]?(?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d+)?"),
-    ".": re.compile(r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"),
+    # The first group of a grouped number never starts with 0: '0.014' is
+    # not fourteen, whatever the declared separator.
+    ",": re.compile(r"[+-]?(?:[1-9]\d{0,2}(?:\.\d{3})+|\d+)(?:,\d+)?"),
+    ".": re.compile(r"[+-]?(?:[1-9]\d{0,2}(?:,\d{3})+|\d+)(?:\.\d+)?"),
 }
 DecimalSeparator = Literal[",", "."]
 # Digits and separators that do not form a number in the format in force
@@ -94,14 +96,13 @@ _NUMERIC_LOOKALIKE_RE = re.compile(r"[+-]?[\d.,\s]+")
 _VALUE_COMPARATOR_RE = re.compile(r"^(<=|>=|<|>)\s*")
 # Other spellings of <= and >= found in lab exports: the single-character
 # symbols, the reversed order, and a space inside the pair.
-_ALT_COMPARATOR_RE = re.compile(r"^(≤|⩽|≥|⩾|=<|=>|<\s+=|>\s+=)\s*([+-]?\d[\d.,]*)$")
+_ALT_COMPARATOR_RE = re.compile(r"^(≤|⩽|≥|⩾|=<|=>|<\s+=|>\s+=)\s*(.+)$")
 _ALT_COMPARATORS = {"≤": "<=", "⩽": "<=", "=<": "<=", "≥": ">=", "⩾": ">=", "=>": ">="}
 # A text value that reads like a measurement: it starts with a comparator, or
 # is a number followed by more text ('5.2 H', '< 5.0 mmol/L').
 _MEASUREMENT_LIKE_RE = re.compile(r"^(?:[<>≤≥⩽⩾]|=[<>])|^[+-]?\d+(?:[.,]\d+)?\s+\S")
 # A reference bound written as a limit: '<5', '<= 5', '≥60'.
-_BOUND_LIMIT_RE = re.compile(r"^(<=|>=|<|>|≤|⩽|≥|⩾|=<|=>)\s*(.+)$")
-_UPPER_LIMITS = frozenset({"<", "<=", "≤", "⩽", "=<"})
+_BOUND_LIMIT_RE = re.compile(r"^(<\s*=|>\s*=|<|>|≤|⩽|≥|⩾|=<|=>)\s*(.+)$")
 
 
 def _canonical_number(text: str, separator: DecimalSeparator | None) -> str | None:
@@ -116,6 +117,18 @@ def _canonical_number(text: str, separator: DecimalSeparator | None) -> str | No
     return text.replace(grouping, "").replace(separator, ".")
 
 
+def _check_decimal_separator(value: Any) -> "DecimalSeparator | None":
+    """A declared separator, or None; anything else is a configuration error."""
+    separator = _as_text(value) or None
+    if separator == ",":
+        return ","
+    if separator == ".":
+        return "."
+    if separator is None:
+        return None
+    raise ValueError(f"decimal_separator must be ',' or '.', got {value!r}")
+
+
 def _format_problem(name: str, raw: str, separator: DecimalSeparator | None) -> str:
     if separator is None:
         return (
@@ -128,15 +141,24 @@ def _format_problem(name: str, raw: str, separator: DecimalSeparator | None) -> 
     )
 
 
-def _normalize_value(text: str) -> str:
+def _normalize_value(text: str, separator: "DecimalSeparator | None") -> str:
     """``≤5``, ``=<5`` or ``< =5`` as ``<=5`` (and likewise for ``>=``), so
-    the API reads a number with a comparator. Anything else is returned
-    untouched: a text result stays verbatim."""
+    the API reads a number with a comparator — but only when what follows is
+    a number in the format in force. Anything else is returned untouched: a
+    text result (``≤01.02.2024``) stays verbatim."""
     match = _ALT_COMPARATOR_RE.match(text)
     if match is None:
         return text
-    spelled = re.sub(r"\s", "", match.group(1))
-    return f"{_ALT_COMPARATORS.get(spelled, spelled)}{match.group(2)}"
+    number = match.group(2).strip()
+    if _canonical_number(number, separator) is None:
+        return text
+    return f"{_comparator(match.group(1))}{number}"
+
+
+def _comparator(spelled: str) -> str:
+    """Any accepted spelling of a comparator as the API's own."""
+    compact = re.sub(r"\s", "", spelled)
+    return _ALT_COMPARATORS.get(compact, compact)
 
 
 def _split_comparator(value: str) -> tuple[str, str]:
@@ -230,8 +252,10 @@ class _ReferenceRange:
     high: float | None = None
     #: Why the row must be rejected, if it must.
     problem: str | None = None
-    #: Text bounds: not sent (the API takes numbers), reported as notes.
-    dropped: tuple[str, ...] = ()
+    #: A text range, sent as ``reference_text`` (it replaces the bounds, so
+    #: it only ever comes alone), and the field it was given in.
+    text: str | None = None
+    text_field: str | None = None
 
 
 def _reference_range(result: "LabResult") -> _ReferenceRange:
@@ -246,7 +270,7 @@ def _reference_range(result: "LabResult") -> _ReferenceRange:
     separator = result.decimal_separator
     bounds: dict[str, float] = {}
     given: list[str] = []
-    texts: list[str] = []
+    texts: list[tuple[str, str]] = []
     for name, side in (("reference_low", "low"), ("reference_high", "high")):
         raw = getattr(result, name)
         if raw is None:
@@ -260,7 +284,7 @@ def _reference_range(result: "LabResult") -> _ReferenceRange:
             number = match.group(2).strip()
             canonical = _canonical_number(number, separator)
             if canonical is not None:
-                upper = match.group(1) in _UPPER_LIMITS
+                upper = _comparator(match.group(1)).startswith("<")
                 if upper != (side == "high"):
                     kind, home = (
                         ("an upper", "reference_high")
@@ -273,7 +297,7 @@ def _reference_range(result: "LabResult") -> _ReferenceRange:
                 continue
         if _NUMERIC_LOOKALIKE_RE.fullmatch(number):
             return _ReferenceRange(problem=_format_problem(name, raw, separator))
-        texts.append(f"{name} '{raw}'")
+        texts.append((name, raw))
     if texts and len(given) > 1:
         return _ReferenceRange(
             problem=(
@@ -281,13 +305,20 @@ def _reference_range(result: "LabResult") -> _ReferenceRange:
                 "reference_low and reference_high, with the other left empty"
             )
         )
-    return _ReferenceRange(
-        low=bounds.get("low"), high=bounds.get("high"), dropped=tuple(texts)
-    )
+    if texts:
+        name, text = texts[0]
+        return _ReferenceRange(text=text, text_field=name)
+    return _ReferenceRange(low=bounds.get("low"), high=bounds.get("high"))
 
 
 def _bound_text(raw: float | str) -> str:
-    return raw if isinstance(raw, str) else f"{raw:g}"
+    return raw if isinstance(raw, str) else _number_text(raw)
+
+
+def _number_text(number: float) -> str:
+    """``5.0`` as ``5``, ``1234567.0`` as ``1234567`` — not ``1.23457e+06``."""
+    text = repr(number)
+    return text[:-2] if text.endswith(".0") else text
 
 
 @dataclass(frozen=True)
@@ -318,8 +349,9 @@ _NOTE_SUMMARIES: dict[str, str] = {
         "result cannot be compared against a numeric range)"
     ),
     "reference_text": (
-        "a reference bound is text, not a number or a limit such as <5, so it "
-        "is not stored; the result itself is"
+        "this Prism deployment stores only numeric reference ranges, so a "
+        "text range is left out; the result itself is stored. Prism versions "
+        "that support it keep the text as referenceRange.text"
     ),
 }
 
@@ -330,9 +362,7 @@ _NOTE_EXAMPLES = 5
 def _row_notes(index: int, result: "LabResult") -> list[_LabNote]:
     """What will not be stored exactly as given for a row that is sent."""
     reference = _reference_range(result)
-    notes = [
-        _LabNote(index, result, "reference_text", text) for text in reference.dropped
-    ]
+    notes: list[_LabNote] = []
     text = str(result.value)
     if _value_kind(_value_for_api(result)) != "text":
         return notes
@@ -351,8 +381,34 @@ def _row_notes(index: int, result: "LabResult") -> list[_LabNote]:
     return notes
 
 
+def _unstored_reference_texts(
+    sent: list[tuple[int, "LabResult"]], entries: list[dict[str, Any]]
+) -> list[_LabNote]:
+    """Notes for text ranges the API did not put in the Observation.
+
+    An older Prism deployment ignores ``reference_text`` rather than refusing
+    it, so the returned resource is the only way to tell whether it was kept.
+    A row without a returned resource (rejected by the API) gets no note."""
+    returned: dict[str, dict[str, Any]] = {}
+    for entry in entries:
+        resource = entry.get("resource") or {}
+        for identifier in resource.get("identifier", []):
+            if identifier.get("system") == LAB_RESULT_IDENTIFIER_SYSTEM:
+                returned[identifier.get("value")] = resource
+    notes = []
+    for index, result in sent:
+        reference = _reference_range(result)
+        resource = returned.get(result.lab_result_id)
+        if reference.text is None or resource is None:
+            continue
+        if not any(r.get("text") for r in resource.get("referenceRange", [])):
+            detail = f"{reference.text_field} '{reference.text}'"
+            notes.append(_LabNote(index, result, "reference_text", detail))
+    return notes
+
+
 def _bound_or_blank(bound: float | None) -> str:
-    return "" if bound is None else f"{bound:g}"
+    return "" if bound is None else _number_text(bound)
 
 
 def _log_notes(notes: list[_LabNote], row_of: Callable[[int], int] = int) -> None:
@@ -420,9 +476,15 @@ def _check_lab_columns(
     for key in columns:
         if key not in valid_fields:
             raise ValueError(f"Unknown LabResult field in columns: '{key}'")
+    if columns.get("decimal_separator"):
+        raise ValueError(
+            "decimal_separator describes the whole feed: pass it as "
+            "decimal_separator=',' (or '.'), not as a column"
+        )
     for key in defaults:
         if key not in valid_fields:
             raise ValueError(f"Unknown LabResult field in defaults: '{key}'")
+    _check_decimal_separator(defaults.get("decimal_separator"))
     return {k: v for k, v in columns.items() if isinstance(v, str)}
 
 
@@ -480,9 +542,9 @@ class LabResult:
     #: ``>60`` or ``>=60`` (the symbol is dropped, the number kept). A number
     #: is coerced to float; anything else is kept as given and read by
     #: ``ingest()``, which rejects an upper limit here (``<5`` belongs in
-    #: ``reference_high``) and a malformed number. Text (``Negatief``) is
-    #: accepted in only one of the two fields; it is not stored yet, but does
-    #: not reject the row.
+    #: ``reference_high``) and a malformed number. Text (``Negatief``,
+    #: ``3.5-5.1``) is accepted in only one of the two fields, with the other
+    #: empty, and becomes the Observation's ``referenceRange.text``.
     reference_low: float | str | None = None
     #: Upper bound of the normal range: a number, or an upper limit such as
     #: ``<5`` or ``<=5``. Same rules as ``reference_low``, mirrored.
@@ -508,12 +570,7 @@ class LabResult:
     decimal_separator: DecimalSeparator | None = None
 
     def __post_init__(self) -> None:
-        separator = _as_text(self.decimal_separator) or None
-        if separator not in (None, ",", "."):
-            raise ValueError(
-                f"decimal_separator must be ',' or '.', got {self.decimal_separator!r}"
-            )
-        self.decimal_separator = separator
+        self.decimal_separator = _check_decimal_separator(self.decimal_separator)
         given_value = self.value
         for name in (
             "patient_identifier",
@@ -523,6 +580,9 @@ class LabResult:
             "lab_result_id",
         ):
             setattr(self, name, _as_text(getattr(self, name)))
+        if isinstance(given_value, float) and "e" in str(self.value).lower():
+            # 1.5e-05 from a dataframe is a number too, not text.
+            self.value = format(decimal.Decimal(str(self.value)), "f")
         if (
             self.decimal_separator == ","
             and self.value
@@ -531,7 +591,7 @@ class LabResult:
             # A number given as a number: written as the declared format
             # reads it, so it is sent back unchanged.
             self.value = str(self.value).replace(".", ",")
-        self.value = _normalize_value(str(self.value))
+        self.value = _normalize_value(str(self.value), self.decimal_separator)
         self.status = _as_text(self.status) or "final"
         for name in ("loinc_code", "unit", "encounter_id", "practitioner_id"):
             setattr(self, name, _as_text(getattr(self, name)) or None)
@@ -582,7 +642,12 @@ def _typed_numbers(
     """The database layer hands rows over as text, so a NUMERIC column's
     ``12.5`` would be read like a text column's — and with
     ``decimal_separator=","`` rejected. A column the driver returned numbers
-    for is turned back into Decimal, which is read as the number it is."""
+    for is turned back into Decimal, which is read as the number it is.
+
+    "Returned numbers" is judged by the column's first non-NULL value. Typed
+    databases are exact; a SQLite column mixing numbers and text is judged
+    by whichever comes first, and a cell of the other kind may be rejected.
+    """
     numeric = [c for c in columns if source._is_numeric_column(c)]
     if not numeric:
         return row
@@ -838,8 +903,8 @@ class LabIngestionPipeline:
         API refused the row), ``fhir_rejected`` (your FHIR server refused the
         bundle) — followed by a summary line. Rows that are stored, but not
         exactly as given (a value stored as text, a unit or reference range
-        dropped from a text result, a text reference bound), are logged at
-        WARNING, grouped by kind.
+        dropped from a text result, a text range the Prism deployment does not
+        store), are logged at WARNING, grouped by kind.
 
         Args:
             results: LabResult objects (see :meth:`LabResult.from_rows`).
@@ -891,6 +956,8 @@ class LabIngestionPipeline:
 
         rejections: list[LabRejection] = []
         notes: list[_LabNote] = []
+        #: Rows of a bundle the FHIR server refused: reported by its failure.
+        unstored_at: set[int] = set()
 
         def reject(
             index: int, result: LabResult, reason: str, stage: RejectionStage
@@ -1016,6 +1083,8 @@ class LabIngestionPipeline:
                     row["reference_low"] = reference.low
                 if reference.high is not None:
                     row["reference_high"] = reference.high
+                if reference.text is not None:
+                    row["reference_text"] = reference.text
                 if encounter_fhir_id:
                     row["encounter_id"] = encounter_fhir_id
                 if practitioner_fhir_id:
@@ -1054,6 +1123,7 @@ class LabIngestionPipeline:
                     )
 
                 entries = response.get("bundle", {}).get("entry", [])
+                notes.extend(_unstored_reference_texts(chunk_sent, entries))
                 if not entries:
                     continue
                 # Identifier-based conditional creates make re-runs
@@ -1070,6 +1140,8 @@ class LabIngestionPipeline:
                 # nothing, and reporting its rows as accepted would print a
                 # success headline over a run that wrote nothing.
                 accepted += persist_result.created + persist_result.updated
+                if not persist_result.success:
+                    unstored_at.update(index for index, _ in chunk_sent)
                 logger.info(
                     f"Patient {patient_identifier}: {len(entries)} lab "
                     f"result(s) posted ({persist_result.created} created, "
@@ -1078,9 +1150,10 @@ class LabIngestionPipeline:
                 )
 
         rejections.sort(key=lambda r: r.index)
-        # A row rejected after validation (reference, server) is reported by
-        # its rejection; a note on what it would have lost is noise.
-        rejected_at = {r.index for r in rejections}
+        # A row rejected after validation (reference, server) or lost with a
+        # refused bundle is reported as such; a note on what it would have
+        # lost is noise.
+        rejected_at = {r.index for r in rejections} | unstored_at
         outcome = LabIngestionOutcome(
             total=len(results),
             accepted=accepted,

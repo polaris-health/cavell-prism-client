@@ -441,7 +441,7 @@ class TestLabsFromDatabase:
             "  lab_result L7 patient=MRN-2 row=6: value 'Negatief', unit 'IU/mL'",
         ]
 
-    def test_decimal_separator_default_keeps_numeric_columns(self, client, lab_conn):
+    def test_decimal_separator_keeps_numeric_columns_numbers(self, client, lab_conn):
         """decimal_separator applies to text: a NUMERIC column's floats are
         sent as the numbers they are, a text column's decimal commas as
         periods."""

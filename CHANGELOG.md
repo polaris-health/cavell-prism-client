@@ -6,7 +6,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-## [0.10.1] - 2026-12-11
+## [0.11.0] - 2026-12-14
 
 ### Security
 
@@ -35,10 +35,13 @@ adheres to [Semantic Versioning](https://semver.org/).
   read as that bound: `<5` / `<=5` in `reference_high` is an upper bound of 5,
   `>60` / `>=60` in `reference_low` a lower bound of 60. A limit in the other
   field (`<5` in `reference_low`) is rejected, rather than stored backwards.
-- **Text in a reference field no longer rejects the row.** A text bound
-  (`Negatief`, `see report`) in one of the two fields, with the other empty,
-  is left out with a warning and the result is stored. Text next to anything
-  in the other field is rejected.
+- **Text reference ranges.** Text in a reference field (`Negatief`,
+  `3.5-5.1`, `see report`) used to reject the row. Text in one of the two
+  fields, with the other empty, is now stored verbatim as the Observation's
+  `referenceRange.text`, for numeric and text results alike. Text next to
+  anything in the other field is rejected. Requires a Prism deployment that
+  supports text reference ranges; an older one stores the result without the
+  text, and the SDK logs a warning for those rows.
 - Reference bounds read from a database `NUMERIC` / `DECIMAL` column (a
   `Decimal`) were rejected as "not numeric"; they are now read as numbers.
 - **More comparator spellings in `value`.** `≤5`, `≥60`, `=<5`, `=>60` and
@@ -57,8 +60,9 @@ adheres to [Semantic Versioning](https://semver.org/).
   `NUMERIC` columns) are used as they are.
 - **Warnings for rows stored differently from how they were given.** A value
   that is not a plain number (`5.2 H`, `< 5.0 mmol/L`), a unit or reference
-  range dropped because the value is text, and a text reference bound are
-  logged at WARNING on `cavell_client.labs`, grouped by kind with the first
+  range dropped because the value is text, and a text range the Prism
+  deployment did not store are logged at WARNING on `cavell_client.labs`,
+  grouped by kind with the first
   rows of each. See "Warnings: stored, but not as given" in the CSV field
   reference.
 

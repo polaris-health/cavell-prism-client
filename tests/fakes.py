@@ -213,23 +213,23 @@ class FakeAPI:
         return {
             "rejected": [],
             "bundle": {
-                "entry": [
-                    {
-                        "resource": {
-                            "resourceType": "Observation",
-                            "subject": {"reference": f"Patient/{patient_id}"},
-                            "identifier": [
-                                {
-                                    "system": LAB_RESULT_IDENTIFIER_SYSTEM,
-                                    "value": row["lab_result_id"],
-                                }
-                            ],
-                        }
-                    }
-                    for row in rows
-                ]
+                "entry": [{"resource": _observation(patient_id, r)} for r in rows]
             },
         }
+
+
+def _observation(patient_id: str, row: dict) -> dict:
+    """What a current Prism deployment builds, as far as the tests look."""
+    resource: dict = {
+        "resourceType": "Observation",
+        "subject": {"reference": f"Patient/{patient_id}"},
+        "identifier": [
+            {"system": LAB_RESULT_IDENTIFIER_SYSTEM, "value": row["lab_result_id"]}
+        ],
+    }
+    if row.get("reference_text"):
+        resource["referenceRange"] = [{"text": row["reference_text"]}]
+    return resource
 
 
 def fake_client() -> Any:

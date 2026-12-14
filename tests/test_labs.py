@@ -83,8 +83,23 @@ def mock_practitioner_lookup(httpx_mock, identifier, fhir_id, **kw):
     )
 
 
-def _api_response(lab_result_ids, rejected=()):
-    """A canned /ingest/lab-results body: one bundle entry per id."""
+def _observation(lab_result_id, reference_text=None):
+    resource = {
+        "resourceType": "Observation",
+        "identifier": [{"system": "urn:cavell:lab-result", "value": lab_result_id}],
+    }
+    if reference_text is not None:
+        resource["referenceRange"] = [{"text": reference_text}]
+    return resource
+
+
+def _api_response(lab_result_ids, rejected=(), reference_texts=None):
+    """A canned /ingest/lab-results body: one bundle entry per id.
+
+    ``reference_texts`` (id -> text) plays a Prism deployment that stores
+    text ranges; without it the response is an older deployment's.
+    """
+    reference_texts = reference_texts or {}
     return {
         "bundle": {
             "resourceType": "Bundle",
@@ -92,7 +107,7 @@ def _api_response(lab_result_ids, rejected=()):
             "entry": [
                 {
                     "fullUrl": f"urn:uuid:{i}",
-                    "resource": {"resourceType": "Observation"},
+                    "resource": _observation(rid, reference_texts.get(rid)),
                     "request": {
                         "method": "POST",
                         "url": "Observation",
@@ -715,26 +730,26 @@ def test_reference_numbers_and_limits(low, high, expected):
     reference = _reference_range(_result(reference_low=low, reference_high=high))
     assert (reference.low, reference.high) == expected
     assert reference.problem is None
-    assert reference.dropped == ()
+    assert reference.text is None
 
 
 @pytest.mark.parametrize(
-    ("low", "high", "dropped"),
+    ("low", "high", "field", "text"),
     [
-        ("Negatief", None, ("reference_low 'Negatief'",)),
-        (None, "neg", ("reference_high 'neg'",)),
+        ("Negatief", None, "reference_low", "Negatief"),
+        (None, "neg", "reference_high", "neg"),
         # A range in one field is not split: it is text.
-        ("3.5-5.1", None, ("reference_low '3.5-5.1'",)),
-        (None, "<5 mg/L", ("reference_high '<5 mg/L'",)),
+        ("3.5-5.1", None, "reference_low", "3.5-5.1"),
+        (None, "<5 mg/L", "reference_high", "<5 mg/L"),
     ],
 )
-def test_text_reference_bound_dropped_not_rejected(low, high, dropped):
+def test_text_reference_bound_is_a_text_range(low, high, field, text):
     from cavell_client.labs import _content_problem, _reference_range
 
     result = _result(reference_low=low, reference_high=high)
     reference = _reference_range(result)
     assert (reference.low, reference.high) == (None, None)
-    assert reference.dropped == dropped
+    assert (reference.text_field, reference.text) == (field, text)
     assert _content_problem(result) is None
 
 
@@ -1005,14 +1020,58 @@ def test_ingest_sends_reference_limits_and_declared_decimals(
     assert rows["LAB-3"]["reference_high"] == 0.014
     assert "reference_low" not in rows["LAB-4"]
     assert "reference_high" not in rows["LAB-4"]
+    assert rows["LAB-4"]["reference_text"] == "Negatief"
     assert rows["LAB-5"]["value"] == "<=5"
+    assert all("reference_text" not in rows[i] for i in ("LAB-1", "LAB-2", "LAB-3"))
 
+    # The canned response is an older deployment's: it kept no text range.
     notes = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
     assert notes == [
-        "1 lab result(s): a reference bound is text, not a number or a limit such "
-        "as <5, so it is not stored; the result itself is",
+        "1 lab result(s): this Prism deployment stores only numeric reference "
+        "ranges, so a text range is left out; the result itself is stored. Prism "
+        "versions that support it keep the text as referenceRange.text",
         "  lab_result LAB-4 patient=MRN-1 row=3: reference_low 'Negatief'",
     ]
+
+
+def test_text_range_stored_by_the_deployment_gets_no_warning(
+    httpx_mock, client, caplog
+):
+    mock_api_preflight(httpx_mock)
+    mock_patient_lookup(httpx_mock, "MRN-1", "pat-1")
+    mock_ingest_endpoint(
+        httpx_mock, _api_response(["LAB-1"], reference_texts={"LAB-1": "Negatief"})
+    )
+    mock_transaction(httpx_mock, ["201 Created"])
+
+    outcome = LabIngestionPipeline(client).ingest(
+        [_result(value="Positief", unit=None, reference_high="Negatief")]
+    )
+
+    assert outcome.accepted == 1
+    [row] = _ingest_request_rows(httpx_mock)
+    assert row["reference_text"] == "Negatief"
+    assert "reference_high" not in row
+    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
+
+def test_no_text_range_note_for_a_row_the_api_rejected(httpx_mock, client, caplog):
+    """A row the API rejects is reported by its rejection only."""
+    mock_api_preflight(httpx_mock)
+    mock_patient_lookup(httpx_mock, "MRN-1", "pat-1")
+    mock_ingest_endpoint(
+        httpx_mock,
+        _api_response(
+            [], rejected=[{"index": 0, "lab_result_id": "LAB-1", "reason": "bad"}]
+        ),
+    )
+
+    outcome = LabIngestionPipeline(client).ingest(
+        [_result(value="Positief", unit=None, reference_low="Negatief")]
+    )
+
+    assert [r.stage for r in outcome.rejected] == ["server"]
+    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
 
 
 def test_notes_grouped_for_text_values(httpx_mock, client, caplog):
@@ -1099,3 +1158,131 @@ def test_decimal_bounds_from_a_database_are_numbers():
     assert (result.reference_low, result.reference_high) == (3.5, 5.1)
     assert _content_problem(result) is None
     assert _result(reference_low=Decimal("NaN")).reference_low is None
+
+
+# --- regressions from review ---
+
+
+@pytest.mark.parametrize(
+    ("separator", "fields"),
+    [
+        (",", {"value": "0.014"}),
+        (",", {"value": "<0.014"}),
+        (",", {"value": "-0.500"}),
+        (",", {"value": "00.123"}),
+        (".", {"value": "0,014"}),
+        (",", {"reference_high": "0.014"}),
+        (",", {"reference_high": "<0.014"}),
+        (".", {"reference_low": "0,500"}),
+    ],
+)
+def test_leading_zero_group_is_never_thousands_grouping(separator, fields):
+    """'0.014' with ',' declared is a mismatch, not fourteen."""
+    from cavell_client.labs import _content_problem
+
+    fields = {"value": "4", **fields}
+    problem = _content_problem(_result(decimal_separator=separator, **fields))
+    assert problem is not None
+    assert "is not a number written with decimal_separator" in problem
+
+
+@pytest.mark.parametrize(
+    ("value", "separator"),
+    [
+        ("≥1.2.3", None),
+        ("≤01.02.2024", None),
+        ("=>5.", None),
+        ("≥1,000", None),  # ambiguous without a declared separator: left alone
+        ("≤3.5", ","),  # not a number in the declared format
+    ],
+)
+def test_comparator_spelling_kept_when_no_number_follows(value, separator):
+    assert _result(value=value, decimal_separator=separator).value == value
+
+
+def test_comparator_spelling_rewritten_for_a_declared_format_number():
+    assert _result(value="≤0,014", decimal_separator=",").value == "<=0,014"
+    assert _result(value="≥1,000", decimal_separator=".").value == ">=1,000"
+
+
+@pytest.mark.parametrize(
+    ("low", "high", "expected"),
+    [(None, "< =5", (None, 5.0)), ("> = 60", None, (60.0, None))],
+)
+def test_spaced_comparators_in_reference_fields(low, high, expected):
+    from cavell_client.labs import _reference_range
+
+    reference = _reference_range(_result(reference_low=low, reference_high=high))
+    assert reference.problem is None
+    assert (reference.low, reference.high) == expected
+
+
+def test_decimal_separator_cannot_be_a_column():
+    with pytest.raises(ValueError, match="describes the whole feed"):
+        LabResult.from_rows(
+            [{"id": "L", "mrn": "M", "t": "K", "v": "4", "at": "2025-03-18", "s": ","}],
+            columns={
+                "lab_result_id": "id",
+                "patient_identifier": "mrn",
+                "test_name": "t",
+                "value": "v",
+                "collected_datetime": "at",
+                "decimal_separator": "s",
+            },
+        )
+
+
+def test_invalid_decimal_separator_default_fails_before_any_row():
+    with pytest.raises(ValueError, match="decimal_separator must be ',' or '.'"):
+        LabResult.from_rows(
+            [],
+            columns={
+                "lab_result_id": "id",
+                "patient_identifier": "mrn",
+                "test_name": "t",
+                "value": "v",
+                "collected_datetime": "at",
+            },
+            decimal_separator="comma",
+        )
+
+
+def test_float_in_exponent_form_is_a_number():
+    from cavell_client.labs import _value_for_api, _value_kind
+
+    for separator in (None, ",", "."):
+        result = _result(value=1.5e-05, decimal_separator=separator)
+        assert _value_kind(_value_for_api(result)) == "number"
+        assert float(_value_for_api(result)) == 1.5e-05
+
+
+def test_rejection_message_numbers_are_readable():
+    from cavell_client.labs import _content_problem
+
+    problem = _content_problem(
+        _result(reference_low=1234567.0, reference_high="Negatief")
+    )
+    assert problem is not None
+    assert "reference_low '1234567'" in problem
+
+
+def test_no_notes_for_rows_of_a_refused_bundle(httpx_mock, client, caplog):
+    """A row whose bundle the FHIR server refused is reported by that
+    failure; a note on what it would have lost is noise."""
+    mock_api_preflight(httpx_mock)
+    mock_patient_lookup(httpx_mock, "MRN-1", "pat-1")
+    mock_ingest_endpoint(httpx_mock, _api_response(["LAB-1"]))
+    httpx_mock.add_response(
+        method="POST",
+        url=f"{FHIR}/",
+        status_code=422,
+        json={"resourceType": "OperationOutcome", "issue": []},
+    )
+
+    outcome = LabIngestionPipeline(client).ingest(
+        [_result(value="Negatief", unit="IU/mL")]
+    )
+
+    assert not outcome.success
+    notes = [r.getMessage() for r in caplog.records if r.name == "cavell_client.labs"]
+    assert not any(n.startswith("1 lab result(s)") for n in notes)
