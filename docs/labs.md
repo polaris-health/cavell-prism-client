@@ -124,9 +124,13 @@ sink the batch.
 
 | Referenced by | Identifier system | Created by |
 |---------------|-------------------|------------|
-| `patient_identifier` | `urn:cavell:patient` | `IngestionPipeline.seed()` |
+| `patient_identifier` | `urn:cavell:patient`, or any other system on the Patient | `IngestionPipeline.seed()` |
 | `encounter_id` | `urn:cavell:encounter` | Document extraction with `Document.encounter_id`, or your own writes |
 | `practitioner_id` | `urn:cavell:practitioner` | `IngestionPipeline.seed()` |
+
+A patient is found by any identifier it carries, not only the one it was
+seeded with — see
+[Patients with Several Identifiers](ingestion.md#patients-with-several-identifiers).
 
 Only the patient is mandatory. A row without `encounter_id` produces an
 Observation with no encounter reference — which is what an outpatient or GP

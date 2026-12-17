@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import itertools
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import httpx
 
@@ -18,8 +18,15 @@ from cavell_client.fhir import (
     DOCUMENT_IDENTIFIER_SYSTEM,
     IDENTIFIER_SYSTEM,
     LAB_RESULT_IDENTIFIER_SYSTEM,
+    FHIRClient,
+    PatientIndex,
+    index_patients,
 )
-from cavell_client.models import CavellAPIError, PersistResult
+from cavell_client.models import AmbiguousPatientError, CavellAPIError, PersistResult
+
+#: An identifier system that is not the client's own — what a hospital's
+#: patient-number service would write on a Patient.
+OTHER_SYSTEM = "urn:example:hospital:patient-number"
 
 
 def http_error(status: int, body: dict | str) -> httpx.HTTPStatusError:
@@ -37,6 +44,9 @@ class FakeFHIR:
         self._ids = itertools.count(1)
         #: (system, value) -> FHIR id, for every seeded resource
         self.ids: dict[tuple[str, str], str] = {}
+        #: FHIR id -> Patient resource as last written. Like a real server, a
+        #: seed (an update) replaces the whole resource, identifiers included.
+        self.patients: dict[str, dict] = {}
         #: (patient FHIR id, document_id) -> date of every persisted
         #: DocumentReference
         self.documents: dict[tuple[str, str], str] = {}
@@ -72,12 +82,28 @@ class FakeFHIR:
             key = (r["identifier"][0]["system"], r["identifier"][0]["value"])
             self.ids.setdefault(key, f"{r['resourceType'].lower()}-{next(self._ids)}")
             id_map[key] = self.ids[key]
+            if r["resourceType"] == "Patient":
+                self.patients[self.ids[key]] = {**r, "id": self.ids[key]}
         return PersistResult("success", len(resources), 0, []), id_map
 
+    def add_patient_identifier(
+        self, patient: str, value: str, system: str | None = OTHER_SYSTEM, **extra: str
+    ) -> str:
+        """Give the patient seeded as ``patient`` one more identifier, the way
+        another system writing to the FHIR server would. Returns its FHIR id."""
+        fhir_id = self.ids[(IDENTIFIER_SYSTEM, patient)]
+        entry = {**({"system": system} if system else {}), "value": value, **extra}
+        self.patients[fhir_id].setdefault("identifier", []).append(entry)
+        return fhir_id
+
     # -- bulk scans ----------------------------------------------------
-    def list_patient_ids(self) -> dict[str, str]:
+    def list_patient_ids(self, keep_identifiers_of: Any = ()) -> PatientIndex:
         self.calls.append("list_patient_ids")
-        return {v: i for (s, v), i in self.ids.items() if s == IDENTIFIER_SYSTEM}
+        return index_patients(self.patients.values(), keep_identifiers_of)
+
+    def resolve_patients(self, identifiers: Any) -> PatientIndex:
+        # The real method, on top of this fake's lookups.
+        return FHIRClient.resolve_patients(cast(FHIRClient, self), identifiers)
 
     def list_document_keys(self) -> dict[tuple[str, str], str]:
         self.calls.append("list_document_keys")
@@ -118,8 +144,12 @@ class FakeFHIR:
         return {"id": self.ids[key]} if key in self.ids else None
 
     def find_patient_by_identifier(self, identifier: str):
-        key = (IDENTIFIER_SYSTEM, identifier)
-        return (self.ids[key], {}) if key in self.ids else None
+        self.calls.append("find_patient_by_identifier")
+        index = index_patients(self.patients.values())
+        if identifier in index.ambiguous:
+            raise AmbiguousPatientError(identifier, index.ambiguous[identifier])
+        fhir_id = index.get(identifier)
+        return (fhir_id, self.patients[fhir_id]) if fhir_id else None
 
     def deduplicate_observations(self, entries: list[dict], patient_id: str):
         return entries

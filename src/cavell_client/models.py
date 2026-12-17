@@ -96,6 +96,28 @@ class PatientNotFoundError(CavellError):
         super().__init__(f"Patient not found: {patient_id}")
 
 
+class AmbiguousPatientError(CavellError):
+    """Raised when a patient identifier matches more than one patient.
+
+    A patient is found by any identifier it carries, whatever the identifier
+    system. A value that is the ``urn:cavell:patient`` identifier of a patient
+    always means that patient. A value that only appears under other systems
+    must belong to exactly one patient: when several carry it there is no way
+    to tell which one is meant, and nothing is read from or written to any of
+    them.
+    """
+
+    def __init__(self, identifier: str, patient_ids: "tuple[str, ...] | list[str]"):
+        self.identifier = identifier
+        self.patient_ids = tuple(patient_ids)
+        super().__init__(
+            f"patient identifier '{identifier}' matches {len(self.patient_ids)} "
+            f"patients (FHIR ids {', '.join(self.patient_ids)}) and is the "
+            f"urn:cavell:patient identifier of none of them, so it cannot be "
+            f"told which one is meant"
+        )
+
+
 class OutOfOrderDocument(NamedTuple):
     """One document that predates its patient's newest persisted document.
 

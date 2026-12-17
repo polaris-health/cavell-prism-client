@@ -29,14 +29,18 @@ import httpx
 
 from cavell_client.api import CavellAPI
 from cavell_client.database import UnreadableRow, cell_to_text
-from cavell_client.fhir import LAB_RESULT_IDENTIFIER_SYSTEM, FHIRClient
+from cavell_client.fhir import LAB_RESULT_IDENTIFIER_SYSTEM, FHIRClient, PatientIndex
 from cavell_client.ingestion import (
     _forbid_key_defaults,
     _require_available_columns,
     _require_default_columns,
     _validate_columns,
 )
-from cavell_client.models import FHIRConnectionError, PersistResult
+from cavell_client.models import (
+    AmbiguousPatientError,
+    FHIRConnectionError,
+    PersistResult,
+)
 from cavell_client.reporting import (
     FailureCategory,
     FailureRecord,
@@ -936,7 +940,7 @@ class LabIngestionPipeline:
         self,
         results: list[LabResult],
         *,
-        patient_ids: Mapping[str, str] | None = None,
+        patient_ids: PatientIndex | None = None,
         practitioner_ids: dict[str, str | None] | None = None,
     ) -> tuple[LabIngestionOutcome, list[_LabNote]]:
         """The body of :meth:`ingest`, without the reporting.
@@ -945,7 +949,9 @@ class LabIngestionPipeline:
         are not stored exactly as given (indexes relative to ``results``).
 
         ``patient_ids`` (identifier -> FHIR id, from a bulk scan) replaces the
-        per-patient FHIR lookup; a patient missing from it is unknown.
+        per-patient FHIR lookup; a patient missing from it is unknown. Either
+        way a patient is found by any identifier it carries, and an identifier
+        several patients carry rejects its rows instead of picking one.
         ``practitioner_ids`` is a practitioner lookup cache to share across
         calls (it is filled in place).
         """
@@ -1000,21 +1006,26 @@ class LabIngestionPipeline:
             practitioner_ids = {}
         for patient_identifier in sorted(by_patient):
             patient_rows = by_patient[patient_identifier]
+            ambiguous: str | None = None
             if patient_ids is not None:
                 known = patient_ids.get(patient_identifier)
                 found = (known, {}) if known is not None else None
+                ambiguous = patient_ids.problem(patient_identifier)
             else:
-                found = _fail_closed(
-                    f"Patient lookup '{patient_identifier}'",
-                    self._fhir.find_patient_by_identifier,
-                    patient_identifier,
-                )
+                try:
+                    found = _fail_closed(
+                        f"Patient lookup '{patient_identifier}'",
+                        self._fhir.find_patient_by_identifier,
+                        patient_identifier,
+                    )
+                except AmbiguousPatientError as e:
+                    found, ambiguous = None, str(e)
             if found is None:
                 for index, result in patient_rows:
                     reject(
                         index,
                         result,
-                        f"unknown patient '{patient_identifier}'",
+                        ambiguous or f"unknown patient '{patient_identifier}'",
                         "reference",
                     )
                 continue
@@ -1255,7 +1266,8 @@ class LabIngestionPipeline:
                 raise FHIRConnectionError(f"Scanning existing lab results: {e}") from e
             logger.info(
                 f"ingest_from_database: {len(done):,} lab result(s) already in "
-                f"FHIR for {len(patient_ids):,} patient(s); scanning {source!r}"
+                f"FHIR for {len(set(patient_ids.values())):,} patient(s); "
+                f"scanning {source!r}"
             )
             pending, scanned, total, skipped = self._scan_lab_keys(
                 source, key_columns, patient_ids, done

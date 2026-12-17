@@ -226,7 +226,10 @@ pipeline.seed(
 ```
 
 Either way, nothing is duplicated, because patients are matched on their
-identifier. Seeding up front costs a write per patient per run. In exchange, it
+identifier — any identifier the Patient carries in FHIR, so a row under a
+former patient number goes to the existing patient instead of creating a new
+one (see
+[Patients with Several Identifiers](ingestion.md#patients-with-several-identifiers)). Seeding up front costs a write per patient per run. In exchange, it
 updates the demographics of patients already in FHIR, which
 `extract_from_database()` never does (see [Limits](#11-limits)).
 
@@ -604,7 +607,7 @@ Each row that does not land is classified by **who has to act**:
 | Category | Meaning | Typical cause | What to do |
 |----------|---------|---------------|------------|
 | `data` | The row itself is unusable | Blank text or id, unparseable date, repeated id, a patient record your FHIR server refuses (e.g. an invalid birth date) | Fix the row in your table. It is picked up on the next run |
-| `reference` | The row points at something that does not exist | Unknown organization or practitioner; for labs, unknown patient or encounter | Seed it, or fix the reference |
+| `reference` | The row points at something that does not exist, or that cannot be told apart | Unknown organization or practitioner; a patient identifier several patients carry; for labs, unknown patient or encounter | Seed it, or fix the reference |
 | `prism_rejected` | Prism refused this document or row | A 4xx response; the detail says why | Fix the row if the detail names a content problem; otherwise contact Cavell support with the log line |
 | `prism_unavailable` | Prism or the network failed transiently, through every retry | Timeouts, connection errors, 429, 5xx | Nothing; it is retried on the next run |
 | `prism_partial` | Extracted, but some extraction steps failed | Some resources may be missing | Not retried automatically; contact Cavell support if it recurs |
