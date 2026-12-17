@@ -6,6 +6,40 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- **A patient is found by any identifier on its FHIR Patient resource, not
+  only `urn:cavell:patient`.** Wherever the client takes a patient identifier
+  (`Document.patient_identifier`, `LabResult.patient_identifier`,
+  `Patient.identifier`, `client.find_patient_id()`), every entry of
+  `Patient.identifier` now counts, whatever its `system` and `use`. A note or
+  lab result filed under a former patient number goes to the patient that
+  carries that number, instead of being rejected (CSV, labs) or creating a
+  second patient (`extract_from_database()`). A value that is some patient's
+  `urn:cavell:patient` identifier still means that patient, as before. A value
+  several patients carry under other systems is ambiguous: its rows are
+  rejected (`reference`) and the new `AmbiguousPatientError` is raised by
+  `find_patient_id()`. See "Patients with Several Identifiers" in the
+  ingestion guide.
+- `extract()` and `extract_all()` resolve a document's patient in FHIR when it
+  was not in this run's `seed()` list, so a patient seeded by an earlier run
+  is no longer rejected as unknown.
+- `seed()` looks each patient up before writing it (one search per patient up
+  to 50 patients, one scan of all Patient resources beyond that), and
+  `extract_from_database()` / `ingest_from_database()` scan every Patient
+  resource rather than only those with a `urn:cavell:patient` identifier.
+- `document_id` uniqueness per patient now spans all of the patient's
+  identifiers: the same id under two identifiers of one patient is one
+  document.
+
+### Fixed
+
+- **`seed()` no longer deletes identifiers another system added to a
+  Patient.** Seeding an existing patient replaces the resource; the
+  identifiers it carries besides the seeded one are now written back with it.
+- Patient identifiers containing `|`, `,`, `$` or `\` are escaped in the
+  lookup, so they can be found.
+
 ## [0.11.0] - 2026-12-14
 
 ### Security

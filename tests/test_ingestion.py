@@ -30,11 +30,11 @@ from cavell_client.ingestion import (
 from tests.helpers import (
     mock_api_preflight,
     mock_fhir_auth,
+    mock_no_existing_patients,
     mock_related_documents,
     mock_watermark,
 )
 
-IDENTIFIER_SYSTEM_ENCODED = quote(IDENTIFIER_SYSTEM, safe="")
 ORG_SYSTEM_ENCODED = quote(ORGANIZATION_IDENTIFIER_SYSTEM, safe="")
 
 
@@ -43,7 +43,11 @@ def mock_seed_response(httpx_mock, entries):
 
     entries: list of (status, location) tuples, e.g.
         [("201 Created", "Organization/org-1/_history/1")]
+
+    Also mocks the patient lookups seed() makes before writing patients, as
+    "not in FHIR yet" (see mock_no_existing_patients).
     """
+    mock_no_existing_patients(httpx_mock)
     httpx_mock.add_response(
         method="POST",
         url="http://localhost:8080/fhir/",
@@ -753,6 +757,55 @@ class TestSeed:
         )
 
         assert pipeline._phase == _Phase.PATIENTS_SEEDED
+        assert pipeline._id_map[(IDENTIFIER_SYSTEM, "MRN-1")] == "pat-1"
+
+    def test_reseeding_writes_back_identifiers_of_other_systems(
+        self, client, httpx_mock
+    ):
+        """The update replaces the whole Patient, so what another system added
+        to its identifier list has to travel in the request or it is deleted."""
+        other = {"use": "old", "system": "urn:example:hospital", "value": "H-0050"}
+        mock_fhir_auth(httpx_mock)
+        httpx_mock.add_response(
+            method="GET",
+            url="http://localhost:8080/fhir/Patient?identifier=MRN-1",
+            json={
+                "resourceType": "Bundle",
+                "entry": [
+                    {
+                        "resource": {
+                            "resourceType": "Patient",
+                            "id": "pat-1",
+                            "identifier": [
+                                {"system": IDENTIFIER_SYSTEM, "value": "MRN-1"},
+                                other,
+                            ],
+                        }
+                    }
+                ],
+            },
+        )
+        mock_seed_response(
+            httpx_mock, [("201 Created", "Organization/org-1/_history/1")]
+        )
+        mock_seed_response(httpx_mock, [("200 OK", "Patient/pat-1/_history/2")])
+
+        pipeline = IngestionPipeline(client)
+        pipeline.seed(
+            organizations=[Organization(identifier="CGH-001", name="City General")],
+            patients=[Patient(identifier="MRN-1", gender="female")],
+        )
+
+        bundle = json.loads(httpx_mock.get_requests()[-1].content)
+        [entry] = bundle["entry"]
+        assert (
+            entry["request"]["url"] == f"Patient?identifier={IDENTIFIER_SYSTEM}|MRN-1"
+        )
+        assert entry["resource"]["gender"] == "female"
+        assert entry["resource"]["identifier"] == [
+            {"system": IDENTIFIER_SYSTEM, "value": "MRN-1"},
+            other,
+        ]
         assert pipeline._id_map[(IDENTIFIER_SYSTEM, "MRN-1")] == "pat-1"
 
 
@@ -3154,10 +3207,20 @@ class TestFindPatientId:
 
         httpx_mock.add_response(
             method="GET",
-            url=f"http://localhost:8080/fhir/Patient?identifier={IDENTIFIER_SYSTEM_ENCODED}%7CMRN-123",
+            url="http://localhost:8080/fhir/Patient?identifier=MRN-123",
             json={
                 "resourceType": "Bundle",
-                "entry": [{"resource": {"resourceType": "Patient", "id": "pat-42"}}],
+                "entry": [
+                    {
+                        "resource": {
+                            "resourceType": "Patient",
+                            "id": "pat-42",
+                            "identifier": [
+                                {"system": IDENTIFIER_SYSTEM, "value": "MRN-123"}
+                            ],
+                        }
+                    }
+                ],
             },
         )
 
@@ -3169,7 +3232,7 @@ class TestFindPatientId:
 
         httpx_mock.add_response(
             method="GET",
-            url=f"http://localhost:8080/fhir/Patient?identifier={IDENTIFIER_SYSTEM_ENCODED}%7Cunknown",
+            url="http://localhost:8080/fhir/Patient?identifier=unknown",
             json={"resourceType": "Bundle", "entry": []},
         )
 

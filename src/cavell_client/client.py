@@ -127,10 +127,16 @@ class CavellClient:
         (unlike the pipeline's in-memory id map).
 
         Args:
-            identifier: Patient identifier (e.g., MRN) as passed to seed()
+            identifier: Any identifier the patient carries in FHIR: the one
+                passed to seed() (e.g., an MRN), or one another system added
+                to the Patient resource, whatever its identifier system.
 
         Returns:
             FHIR Patient.id if found, None otherwise
+
+        Raises:
+            AmbiguousPatientError: If several patients carry ``identifier``
+                and for none of them it is the one passed to seed().
         """
         result = self._fhir.find_patient_by_identifier(identifier)
         return result[0] if result else None

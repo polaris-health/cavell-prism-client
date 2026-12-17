@@ -32,6 +32,23 @@ def mock_fhir_preflight(httpx_mock, base_url="http://localhost:8080/fhir"):
     )
 
 
+def mock_no_existing_patients(httpx_mock, base_url="http://localhost:8080/fhir"):
+    """Mock the patient lookups seed() and extract() make: nobody is in FHIR
+    yet under any identifier.
+
+    A prefix match, so a test that wants a patient to exist registers that
+    lookup's exact URL — exact registrations win.
+    """
+    prefix = f"{base_url}/Patient?identifier="
+    if not any(r["url_prefix"] == prefix for r in httpx_mock._responses):
+        httpx_mock.add_response(
+            method="GET",
+            url_prefix=prefix,
+            json={"resourceType": "Bundle", "entry": []},
+            repeat=True,
+        )
+
+
 def mock_related_documents(
     httpx_mock, patient_fhir_id, provenance=(), repeat=True, status_code=200
 ):

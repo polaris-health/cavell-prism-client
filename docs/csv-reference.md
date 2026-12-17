@@ -91,7 +91,7 @@ The `Document` is the unit of extraction — one note in, FHIR resources out.
 | SDK field | Required | Format | What it does |
 |-----------|----------|--------|--------------|
 | `text` | Yes | Free text | The clinical narrative the model reads. Warns below 20 characters |
-| `patient_identifier` | Yes | Your MRN | Resolved against `urn:cavell:patient`; the patient must have been seeded |
+| `patient_identifier` | Yes | Your MRN | Matched against every identifier of the patients in FHIR, whatever the system ([details](ingestion.md#patients-with-several-identifiers)); the patient must already exist — seeded in this run or an earlier one |
 | `date` | Yes | `YYYY-MM-DD`, an ISO datetime (`2024-01-15T09:30:00`, `2024-01-15 09:30:00+01:00` — the date part is kept as written), or `datetime.date` | **The document's own date.** Drives chronological ordering, is sent to the API as `document_date`, and is what every relative expression in the text ("two days ago", "since last winter") is resolved against |
 | `document_id` | Yes | Your note id, unique across the feed | The idempotency key. The resume filter (`skip_processed`), the chronology watermark, and failure reporting all key on it. Stamped onto the DocumentReference |
 | `encounter_id` | No | Your visit id | Ties the note to a hospital stay. The SDK looks the Encounter up (`urn:cavell:encounter`); the API creates it on the first note and **updates it in place** on later ones, and links every resource extracted from the note to it. Omit for standalone notes — then no Encounter is created |
@@ -193,7 +193,7 @@ quantified, interpreted Observation.
 | SDK field | Required | Format | What it does |
 |-----------|----------|--------|--------------|
 | `lab_result_id` | Yes | Starts with a letter or digit, then letters, digits and `. _ : / -`, max 200 chars | **The idempotency key** — typically your LIS accession number. Becomes the Observation's `urn:cavell:lab-result` identifier and drives the conditional create, so re-running a feed matches instead of duplicating. See [Identity and re-runs](#identity-and-re-runs) |
-| `patient_identifier` | Yes | Your MRN | Must already exist in FHIR (`urn:cavell:patient`). The pipeline never creates patients |
+| `patient_identifier` | Yes | Your MRN | Must already exist in FHIR, under any identifier system ([details](ingestion.md#patients-with-several-identifiers)). The pipeline never creates patients |
 | `test_name` | Yes | Free text | The analyte name. Always becomes `code.text`; with a `loinc_code` it is also the coding's display when the code is not in the local LOINC terminology |
 | `value` | Yes | Number, comparator, or text | See [Values](#values-numeric-comparator-qualitative) |
 | `collected_datetime` | Yes | `YYYY-MM-DD` or ISO datetime **with an offset** | When the specimen was drawn → `effectiveDateTime`. See [Datetimes](#datetimes-and-timezones) |

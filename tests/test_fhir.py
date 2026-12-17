@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from cavell_client.fhir import (
+    _PATIENT_LOOKUP_LIMIT,
     _PATIENT_SEARCH_PARAM,
     CONTEXT_RESOURCE_TYPES,
     DOCUMENT_IDENTIFIER_SYSTEM,
@@ -19,15 +20,43 @@ from cavell_client.fhir import (
     ORGANIZATION_IDENTIFIER_SYSTEM,
     PRACTITIONER_IDENTIFIER_SYSTEM,
     FHIRClient,
+    PatientIndex,
     _dedupe_entries_by_id,
+    _escape_search_value,
     _filter_stale_refs,
     _observation_signature,
     _observation_window_start,
+    index_patients,
 )
-from cavell_client.models import FHIRAuthError, PatientNotFoundError
+from cavell_client.models import (
+    AmbiguousPatientError,
+    FHIRAuthError,
+    PatientNotFoundError,
+)
 
-# URL-encoded version of IDENTIFIER_SYSTEM for mock URLs
-IDENTIFIER_SYSTEM_ENCODED = quote(IDENTIFIER_SYSTEM, safe="")
+#: An identifier system that is not the client's own — what a hospital's
+#: patient-number service would write on a Patient.
+OTHER_SYSTEM = "urn:example:hospital:patient-number"
+
+
+def patient(fhir_id, *identifiers):
+    """A Patient resource carrying ``identifiers``, each ``(system, value)``
+    or ``(system, value, use)``; a ``None`` system leaves it out."""
+    entries = []
+    for system, value, *use in identifiers:
+        entry = {"value": value}
+        if system:
+            entry["system"] = system
+        if use:
+            entry["use"] = use[0]
+        entries.append(entry)
+    return {"resourceType": "Patient", "id": fhir_id, "identifier": entries}
+
+
+def patient_bundle(*patients):
+    return {"resourceType": "Bundle", "entry": [{"resource": p} for p in patients]}
+
+
 DOCUMENT_IDENTIFIER_SYSTEM_ENCODED = quote(DOCUMENT_IDENTIFIER_SYSTEM, safe="")
 
 
@@ -170,20 +199,27 @@ class TestPatientOperations:
             fhir.get_patient("missing")
         assert exc_info.value.patient_id == "missing"
 
-    def test_find_patient_by_identifier(self, fhir, httpx_mock):
-        """Test finding patient by identifier."""
+    LOOKUP = "http://localhost:8080/fhir/Patient?identifier="
+
+    def _auth(self, httpx_mock):
         httpx_mock.add_response(
             method="POST",
             url="http://localhost:8080/auth/token",
             json={"access_token": "token"},
         )
+
+    def _lookup(self, httpx_mock, value, *patients):
+        self._auth(httpx_mock)
         httpx_mock.add_response(
             method="GET",
-            url=f"http://localhost:8080/fhir/Patient?identifier={IDENTIFIER_SYSTEM_ENCODED}%7CMRN-456",
-            json={
-                "resourceType": "Bundle",
-                "entry": [{"resource": {"resourceType": "Patient", "id": "found-123"}}],
-            },
+            url=f"{self.LOOKUP}{quote(value, safe='')}",
+            json=patient_bundle(*patients),
+        )
+
+    def test_find_patient_by_identifier(self, fhir, httpx_mock):
+        """Test finding patient by identifier."""
+        self._lookup(
+            httpx_mock, "MRN-456", patient("found-123", (IDENTIFIER_SYSTEM, "MRN-456"))
         )
 
         result = fhir.find_patient_by_identifier("MRN-456")
@@ -194,19 +230,135 @@ class TestPatientOperations:
 
     def test_find_patient_not_found(self, fhir, httpx_mock):
         """Test patient not found by identifier."""
-        httpx_mock.add_response(
-            method="POST",
-            url="http://localhost:8080/auth/token",
-            json={"access_token": "token"},
-        )
-        httpx_mock.add_response(
-            method="GET",
-            url=f"http://localhost:8080/fhir/Patient?identifier={IDENTIFIER_SYSTEM_ENCODED}%7Cunknown",
-            json={"resourceType": "Bundle", "entry": []},
-        )
+        self._lookup(httpx_mock, "unknown")
 
         result = fhir.find_patient_by_identifier("unknown")
         assert result is None
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            (OTHER_SYSTEM, "H-100", "official"),
+            (OTHER_SYSTEM, "H-100", "old"),
+            (None, "H-100"),
+        ],
+        ids=["official", "old", "no-system"],
+    )
+    def test_find_patient_by_an_identifier_of_another_system(
+        self, fhir, httpx_mock, entry
+    ):
+        """The search names no system, so a patient is found by any entry of
+        its identifier list — a replaced hospital number included."""
+        self._lookup(
+            httpx_mock, "H-100", patient("p1", (IDENTIFIER_SYSTEM, "MRN-1"), entry)
+        )
+
+        found = fhir.find_patient_by_identifier("H-100")
+
+        assert found is not None and found[0] == "p1"
+
+    def test_the_cavell_identifier_wins_over_another_patients_other_identifier(
+        self, fhir, httpx_mock
+    ):
+        """A value that is one patient's urn:cavell:patient identifier keeps
+        meaning that patient when another carries it under a different system
+        — what it resolved to before other systems counted."""
+        self._lookup(
+            httpx_mock,
+            "H-050",
+            patient("p1", (IDENTIFIER_SYSTEM, "MRN-1"), (OTHER_SYSTEM, "H-050", "old")),
+            patient("p2", (IDENTIFIER_SYSTEM, "H-050")),
+        )
+
+        found = fhir.find_patient_by_identifier("H-050")
+
+        assert found is not None and found[0] == "p2"
+
+    def test_identifier_shared_by_two_patients_is_ambiguous(self, fhir, httpx_mock):
+        """Two patients, neither holding the value as its urn:cavell:patient
+        identifier: picking one could file data under the wrong person."""
+        self._lookup(
+            httpx_mock,
+            "H-050",
+            patient("12", (IDENTIFIER_SYSTEM, "MRN-1"), (OTHER_SYSTEM, "H-050")),
+            patient("7", (IDENTIFIER_SYSTEM, "MRN-2"), (OTHER_SYSTEM, "H-050", "old")),
+        )
+
+        with pytest.raises(AmbiguousPatientError) as exc_info:
+            fhir.find_patient_by_identifier("H-050")
+
+        assert exc_info.value.identifier == "H-050"
+        assert exc_info.value.patient_ids == ("7", "12")
+        assert "matches 2 patients (FHIR ids 7, 12)" in str(exc_info.value)
+
+    def test_one_patient_carrying_the_value_twice_is_not_ambiguous(
+        self, fhir, httpx_mock
+    ):
+        self._lookup(
+            httpx_mock,
+            "H-100",
+            patient(
+                "p1",
+                (IDENTIFIER_SYSTEM, "H-100"),
+                (OTHER_SYSTEM, "H-100", "official"),
+                ("urn:example:other", "H-100"),
+            ),
+        )
+
+        found = fhir.find_patient_by_identifier("H-100")
+
+        assert found is not None and found[0] == "p1"
+
+    def test_duplicate_cavell_identifier_uses_the_oldest_patient(
+        self, fhir, httpx_mock, caplog
+    ):
+        """Seeding upserts on the identifier, so only a manual write leaves
+        two; like the other lookups, the smallest id wins, warned."""
+        self._lookup(
+            httpx_mock,
+            "MRN-1",
+            patient("12", (IDENTIFIER_SYSTEM, "MRN-1")),
+            patient("7", (IDENTIFIER_SYSTEM, "MRN-1")),
+        )
+
+        with caplog.at_level(logging.WARNING, logger="cavell_client.fhir"):
+            found = fhir.find_patient_by_identifier("MRN-1")
+
+        assert found is not None and found[0] == "7"
+        assert "2 Patients carry urn:cavell:patient identifier 'MRN-1'" in caplog.text
+
+    def test_a_match_that_does_not_carry_the_value_is_ignored(self, fhir, httpx_mock):
+        """A server matching loosely (another case, say) must not resolve an
+        identifier to a patient that does not carry it."""
+        self._lookup(
+            httpx_mock, "mrn-456", patient("p1", (IDENTIFIER_SYSTEM, "MRN-456"))
+        )
+
+        assert fhir.find_patient_by_identifier("mrn-456") is None
+
+    def test_search_syntax_in_the_identifier_is_escaped(self, fhir, httpx_mock):
+        """Unescaped, ``A|B`` would search system A for code B and ``A,B``
+        for A or B — the identifier would never match itself."""
+        value = "A|B,C$D\\E"
+        escaped = r"A\|B\,C\$D\\E"
+        assert _escape_search_value(value) == escaped
+        self._auth(httpx_mock)
+        httpx_mock.add_response(
+            method="GET",
+            url_prefix=self.LOOKUP,
+            json=patient_bundle(patient("p1", (OTHER_SYSTEM, value))),
+        )
+
+        found = fhir.find_patient_by_identifier(value)
+
+        assert found is not None and found[0] == "p1"
+        sent = httpx_mock.get_requests()[-1].url.params["identifier"]
+        assert sent == escaped
+
+    def test_empty_identifier_finds_nobody_without_searching(self, fhir, httpx_mock):
+        """An empty search value would match every patient on the server."""
+        assert fhir.find_patient_by_identifier("") is None
+        assert httpx_mock.get_requests() == []
 
     def test_create_patient(self, fhir, httpx_mock):
         """Test patient creation."""
@@ -253,7 +405,7 @@ class TestPatientOperations:
         # Search returns empty
         httpx_mock.add_response(
             method="GET",
-            url=f"http://localhost:8080/fhir/Patient?identifier={IDENTIFIER_SYSTEM_ENCODED}%7Cnew-mrn",
+            url="http://localhost:8080/fhir/Patient?identifier=new-mrn",
             json={"resourceType": "Bundle", "entry": []},
         )
         # Create patient
@@ -3268,6 +3420,116 @@ class TestPostBundleTokenRefresh:
         assert result.status == "failed"
 
 
+class TestIndexPatients:
+    """index_patients(): which patient an identifier value means."""
+
+    def test_identifier_entries_that_cannot_be_matched_are_skipped(self):
+        index = index_patients(
+            [
+                {"resourceType": "Patient", "id": "p1"},  # no identifiers
+                {"resourceType": "Patient", "identifier": [{"value": "NO-ID"}]},
+                {
+                    "resourceType": "Patient",
+                    "id": "p2",
+                    "identifier": [
+                        {"system": OTHER_SYSTEM},  # no value
+                        {"system": OTHER_SYSTEM, "value": ""},
+                        {"system": OTHER_SYSTEM, "value": 42},
+                        "not-an-entry",
+                        {"system": OTHER_SYSTEM, "value": "H-1"},
+                    ],
+                },
+            ]
+        )
+
+        assert index == {"H-1": "p2"}
+
+    def test_values_are_compared_exactly(self):
+        index = index_patients([patient("p1", (IDENTIFIER_SYSTEM, "MRN-1"))])
+
+        assert "mrn-1" not in index
+        assert "MRN-1 " not in index
+
+    def test_keeps_the_identifiers_of_the_patients_asked_about(self):
+        """What seeding writes back so an update does not delete them — every
+        entry, usable for matching or not."""
+        typed_only = {"type": {"text": "passport"}}
+        p1 = patient("p1", (IDENTIFIER_SYSTEM, "MRN-1"), (OTHER_SYSTEM, "H-1", "old"))
+        p1["identifier"].append(typed_only)
+        p2 = patient("p2", (IDENTIFIER_SYSTEM, "MRN-2"), (OTHER_SYSTEM, "H-2"))
+
+        index = index_patients([p1, p2], keep_identifiers_of={"MRN-1"})
+
+        assert index.identifiers == {"p1": p1["identifier"]}
+        assert typed_only in index.identifiers["p1"]
+
+    def test_three_patients_sharing_a_value_are_all_listed(self):
+        index = index_patients(
+            [patient(str(n), (OTHER_SYSTEM, "H-9")) for n in (30, 4, 100)]
+        )
+
+        assert index.ambiguous == {"H-9": ("4", "30", "100")}  # numeric order
+
+
+class TestResolvePatients:
+    """FHIRClient.resolve_patients(): single lookups for a few identifiers,
+    one scan of every Patient for many."""
+
+    BASE = "http://localhost:8080/fhir"
+
+    def _auth(self, httpx_mock):
+        httpx_mock.add_response(
+            method="POST",
+            url="http://localhost:8080/auth/token",
+            json={"access_token": "token"},
+        )
+
+    def test_few_identifiers_are_looked_up_one_by_one(self, fhir, httpx_mock):
+        self._auth(httpx_mock)
+        found = patient("p1", (IDENTIFIER_SYSTEM, "MRN-1"), (OTHER_SYSTEM, "H-1"))
+        responses = {
+            "H-1": patient_bundle(found),
+            "MRN-404": patient_bundle(),
+            "H-050": patient_bundle(
+                patient("p2", (OTHER_SYSTEM, "H-050")),
+                patient("p3", (OTHER_SYSTEM, "H-050")),
+            ),
+        }
+        for value, bundle in responses.items():
+            httpx_mock.add_response(
+                method="GET", url=f"{self.BASE}/Patient?identifier={value}", json=bundle
+            )
+
+        index = fhir.resolve_patients(["H-1", "MRN-404", "H-050", "H-1"])
+
+        assert index == {"H-1": "p1"}
+        assert index.ambiguous == {"H-050": ("p2", "p3")}
+        assert index.identifiers == {"p1": found["identifier"]}
+
+    def test_many_identifiers_use_one_scan(self, fhir, httpx_mock):
+        self._auth(httpx_mock)
+        wanted = [f"MRN-{n}" for n in range(_PATIENT_LOOKUP_LIMIT + 1)]
+        seeded = patient("p1", (IDENTIFIER_SYSTEM, "MRN-1"), (OTHER_SYSTEM, "H-1"))
+        httpx_mock.add_response(
+            method="GET",
+            url=f"{self.BASE}/Patient?_elements=identifier&_count=1000",
+            json=patient_bundle(
+                seeded, patient("p-other", (IDENTIFIER_SYSTEM, "SOMEONE-ELSE"))
+            ),
+        )
+
+        index = fhir.resolve_patients(wanted)
+
+        assert index["MRN-1"] == "p1"
+        assert "MRN-2" not in index
+        assert index.identifiers == {"p1": seeded["identifier"]}
+        assert len(httpx_mock.get_requests()) == 2  # token + the one scan
+
+    def test_no_identifiers_makes_no_request(self, fhir, httpx_mock):
+        assert fhir.resolve_patients([]) == PatientIndex()
+        assert httpx_mock.get_requests() == []
+
+
 class TestBulkIdentifierScans:
     """FHIRClient.list_patient_ids / list_document_keys / list_lab_result_keys."""
 
@@ -3286,37 +3548,72 @@ class TestBulkIdentifierScans:
             f"&_elements={quote(elements, safe='')}&_count=1000"
         )
 
-    def test_list_patient_ids_maps_identifier_to_fhir_id(self, fhir, httpx_mock):
+    PATIENT_SCAN = f"{BASE}/Patient?_elements=identifier&_count=1000"
+
+    def test_list_patient_ids_maps_every_identifier_to_its_patient(
+        self, fhir, httpx_mock
+    ):
+        """Every Patient is scanned and every identifier counts, whatever its
+        system — not only the urn:cavell:patient one."""
         self._auth(httpx_mock)
         httpx_mock.add_response(
             method="GET",
-            url=self._url("Patient", IDENTIFIER_SYSTEM, "identifier"),
+            url=self.PATIENT_SCAN,
+            json=patient_bundle(
+                patient("p1", ("urn:other", "X"), (IDENTIFIER_SYSTEM, "MRN-1")),
+                patient("p2", (IDENTIFIER_SYSTEM, "MRN-2")),
+                patient("p3", (OTHER_SYSTEM, "H-300", "old")),  # never seeded
+            ),
+        )
+
+        index = fhir.list_patient_ids()
+
+        assert index == {"X": "p1", "MRN-1": "p1", "MRN-2": "p2", "H-300": "p3"}
+        assert index.ambiguous == {}
+
+    def test_list_patient_ids_reports_ambiguous_identifiers(self, fhir, httpx_mock):
+        self._auth(httpx_mock)
+        httpx_mock.add_response(
+            method="GET",
+            url=self.PATIENT_SCAN,
+            json=patient_bundle(
+                patient("p1", (IDENTIFIER_SYSTEM, "MRN-1"), (OTHER_SYSTEM, "H-050")),
+                patient("p2", (IDENTIFIER_SYSTEM, "MRN-2"), (OTHER_SYSTEM, "H-050")),
+                # H-060: p1's old number, but p3's own urn:cavell:patient one.
+                patient("p3", (IDENTIFIER_SYSTEM, "H-060")),
+                patient("p4", (IDENTIFIER_SYSTEM, "MRN-4"), (OTHER_SYSTEM, "H-060")),
+            ),
+        )
+
+        index = fhir.list_patient_ids()
+
+        assert "H-050" not in index
+        assert index.ambiguous == {"H-050": ("p1", "p2")}
+        assert "matches 2 patients (FHIR ids p1, p2)" in (index.problem("H-050") or "")
+        assert index["H-060"] == "p3"
+        assert index.problem("H-060") is None
+        assert index.problem("MRN-1") is None
+
+    def test_list_patient_ids_follows_pagination(self, fhir, httpx_mock):
+        self._auth(httpx_mock)
+        next_url = f"{self.BASE}?_getpages=abc&_getpagesoffset=1"
+        httpx_mock.add_response(
+            method="GET",
+            url=self.PATIENT_SCAN,
             json={
-                "resourceType": "Bundle",
-                "entry": [
-                    {
-                        "resource": {
-                            "resourceType": "Patient",
-                            "id": "p1",
-                            "identifier": [
-                                {"system": "urn:other", "value": "X"},
-                                {"system": IDENTIFIER_SYSTEM, "value": "MRN-1"},
-                            ],
-                        }
-                    },
-                    {
-                        "resource": {
-                            "resourceType": "Patient",
-                            "id": "p2",
-                            "identifier": [
-                                {"system": IDENTIFIER_SYSTEM, "value": "MRN-2"}
-                            ],
-                        }
-                    },
-                ],
+                **patient_bundle(patient("p1", (IDENTIFIER_SYSTEM, "MRN-1"))),
+                "link": [{"relation": "next", "url": next_url}],
             },
         )
-        assert fhir.list_patient_ids() == {"MRN-1": "p1", "MRN-2": "p2"}
+        httpx_mock.add_response(
+            method="GET",
+            url=next_url,
+            json=patient_bundle(patient("p2", (OTHER_SYSTEM, "MRN-1"))),
+        )
+
+        # p2 is on another page and carries the value under another system:
+        # p1's urn:cavell:patient identifier still wins.
+        assert fhir.list_patient_ids() == {"MRN-1": "p1"}
 
     def test_list_document_keys_pairs_ids_with_patient_and_paginates(
         self, fhir, httpx_mock
@@ -3394,11 +3691,7 @@ class TestBulkIdentifierScans:
             "link": [{"relation": "next", "url": loop_url}],
             "entry": [],
         }
-        httpx_mock.add_response(
-            method="GET",
-            url=self._url("Patient", IDENTIFIER_SYSTEM, "identifier"),
-            json=page,
-        )
+        httpx_mock.add_response(method="GET", url=self.PATIENT_SCAN, json=page)
         for _ in range(2):  # the server keeps answering "next" with itself
             httpx_mock.add_response(method="GET", url=loop_url, json=page)
         with pytest.raises(FHIRConnectionError, match="scan is incomplete"):

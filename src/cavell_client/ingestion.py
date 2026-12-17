@@ -25,6 +25,7 @@ from cavell_client.fhir import (
     PRACTITIONER_IDENTIFIER_SYSTEM,
     PRACTITIONER_ROLE_IDENTIFIER_SYSTEM,
     FHIRClient,
+    PatientIndex,
 )
 from cavell_client.models import (
     CavellAPIError,
@@ -119,7 +120,8 @@ def _require_documents(documents: list["Document"]) -> None:
 
 def _dedupe_documents_by_content(
     documents: list["Document"],
-    seen: "set[tuple[str, str, bytes]] | None" = None,
+    seen: "set[tuple[Any, str, bytes]] | None" = None,
+    patient_key: "Callable[[str], Any] | None" = None,
 ) -> tuple[list["Document"], int]:
     """Drop documents that repeat an earlier one's content verbatim.
 
@@ -140,6 +142,9 @@ def _dedupe_documents_by_content(
         documents: Documents in the caller's order.
         seen: Keys of documents already kept by an earlier call, updated in
             place — lets a batched run dedupe across its batches.
+        patient_key: Maps a ``patient_identifier`` to what identifies the
+            patient, so a patient reached through two of its identifiers is
+            still one patient. Defaults to the identifier itself.
 
     Returns:
         ``(kept, dropped_count)``.
@@ -150,7 +155,8 @@ def _dedupe_documents_by_content(
     dropped = 0
     for doc in documents:
         digest = hashlib.sha256(doc.text.strip().encode("utf-8")).digest()
-        key = (doc.patient_identifier, str(doc.date), digest)
+        patient = doc.patient_identifier
+        key = (patient_key(patient) if patient_key else patient, str(doc.date), digest)
         if key in seen:
             dropped += 1
             logger.debug(
@@ -1260,6 +1266,9 @@ class IngestionPipeline:
         self._default_organization = default_organization
         self._phase = _Phase.CREATED
         self._id_map: dict[tuple[str, str], str] = {}
+        #: Patient identifier -> why it cannot be used: several patients
+        #: carry it. Its documents are rejected, and it is never seeded.
+        self._ambiguous_patients: dict[str, str] = {}
         self._practitioner_names: dict[str, str] = {}
         self._totals = _RunStats()
         #: The API key passed the pre-flight check; not repeated per batch.
@@ -1292,6 +1301,51 @@ class IngestionPipeline:
     def _resolve_id(self, system: str, identifier: str) -> str:
         """Look up a FHIR server ID from the id_map."""
         return self._id_map[(system, identifier)]
+
+    def _patient_key(self, identifier: str) -> tuple[str, str]:
+        """What identifies the patient behind ``identifier`` within a run.
+
+        Its FHIR id once known, so that a patient reached through two of its
+        identifiers (a current and a former hospital number, say) is one
+        patient: one document timeline, one worker, one set of document ids.
+        Until then, the identifier itself.
+        """
+        fhir_id = self._id_map.get((IDENTIFIER_SYSTEM, identifier))
+        return ("id", fhir_id) if fhir_id is not None else ("identifier", identifier)
+
+    def _register_patients(
+        self, index: PatientIndex, identifiers: Iterable[str]
+    ) -> None:
+        """Record what a FHIR lookup found for ``identifiers``: the patients
+        they resolve to, and the ones several patients carry."""
+        for identifier in identifiers:
+            self._ambiguous_patients.pop(identifier, None)
+            fhir_id = index.get(identifier)
+            if fhir_id is not None:
+                self._id_map[(IDENTIFIER_SYSTEM, identifier)] = fhir_id
+            elif problem := index.problem(identifier):
+                self._ambiguous_patients[identifier] = problem
+
+    def _resolve_unseeded_patients(self, documents: "Iterable[Document]") -> None:
+        """Look up in FHIR the patients of ``documents`` that this pipeline
+        did not seed itself.
+
+        A document may name its patient by any identifier the patient carries
+        in FHIR, including one another system added after seeding. Must run
+        before anything keys on the patient (resume filter, duplicate check).
+
+        Raises:
+            httpx.HTTPError / FHIRConnectionError: If the lookup fails — an
+                unreachable FHIR server stops the run rather than rejecting
+                every document as an unknown patient.
+        """
+        unseeded = {
+            doc.patient_identifier
+            for doc in documents
+            if (IDENTIFIER_SYSTEM, doc.patient_identifier) not in self._id_map
+        }
+        if unseeded:
+            self._register_patients(self._fhir.resolve_patients(unseeded), unseeded)
 
     def seed(
         self,
@@ -1410,11 +1464,58 @@ class IngestionPipeline:
             self._seed_chunked(role_resources, "practitioner roles")
 
         # Seed patients
-        self._seed_chunked(
-            [self._patient_resource(patient) for patient in patients], "patients"
-        )
+        self._seed_chunked(self._patients_to_seed(patients), "patients")
 
         self._phase = _Phase.PATIENTS_SEEDED
+
+    def _patients_to_seed(self, patients: list[Patient]) -> list[dict]:
+        """The Patient resources :meth:`seed` writes for ``patients``, after
+        looking each one up in FHIR by its identifier.
+
+        - Not in FHIR: created, as before.
+        - Found by its ``urn:cavell:patient`` identifier: updated. The
+          identifiers the patient carries besides that one are written back
+          with it — an update replaces the whole resource, so leaving them out
+          would delete what another system added.
+        - Found only by another identifier: it *is* that patient. Nothing is
+          written; the identifier is registered so documents naming the
+          patient by it resolve.
+        - Carried by several patients: not seeded (warned); its documents are
+          rejected with the reason.
+        """
+        if not patients:
+            return []
+        wanted = [patient.identifier for patient in patients]
+        index = self._fhir.resolve_patients(wanted)
+        self._register_patients(index, wanted)
+        resources: list[dict] = []
+        for patient in patients:
+            identifier = patient.identifier
+            if problem := self._ambiguous_patients.get(identifier):
+                logger.warning(f"Not seeding patient '{identifier}': {problem}")
+                continue
+            resource = self._patient_resource(patient)
+            fhir_id = index.get(identifier)
+            if fhir_id is not None:
+                existing = index.identifiers.get(fhir_id, [])
+                others = [
+                    entry
+                    for entry in existing
+                    if not (
+                        entry.get("system") == IDENTIFIER_SYSTEM
+                        and entry.get("value") == identifier
+                    )
+                ]
+                if len(others) == len(existing):
+                    logger.info(
+                        f"Patient '{identifier}' is already in FHIR under another "
+                        f"identifier (FHIR id {fhir_id}); using that patient and "
+                        f"leaving it unchanged"
+                    )
+                    continue
+                resource["identifier"] = [*resource["identifier"], *others]
+            resources.append(resource)
+        return resources
 
     def _seed_chunked(self, resources: list[dict], what: str) -> None:
         """Upsert ``resources`` in transactions of at most :data:`_SEED_CHUNK`
@@ -1487,7 +1588,10 @@ class IngestionPipeline:
             check_patient
             and (IDENTIFIER_SYSTEM, patient_identifier) not in self._id_map
         ):
-            return org, f"unknown patient '{patient_identifier}' (not seeded)"
+            return org, self._ambiguous_patients.get(patient_identifier) or (
+                f"unknown patient '{patient_identifier}' (not seeded, and no "
+                f"patient in FHIR carries this identifier)"
+            )
         if practitioner_identifier and (
             practitioner_identifier not in self._practitioner_names
         ):
@@ -1514,9 +1618,11 @@ class IngestionPipeline:
         rejected: list[DocumentRejection] = []
         # Scoped per patient to match the FHIR identity (patient + document
         # identifier); hospital exports commonly restart numbering per patient.
-        first_seen: dict[tuple[str, str], int] = {}
+        # Per resolved patient, so the same document_id under two identifiers
+        # of one patient is a repeat too.
+        first_seen: dict[tuple[tuple[str, str], str | None], int] = {}
         for index, doc in enumerate(documents):
-            key = (doc.patient_identifier, doc.document_id)
+            key = (self._patient_key(doc.patient_identifier), doc.document_id)
             category: Literal["data", "reference"] = "data"
             if key in first_seen:
                 problem = (
@@ -1574,9 +1680,11 @@ class IngestionPipeline:
                 returned — as is, with no FHIR lookups.
 
         Returns:
-            ``(watermarks, out_of_order)``. ``watermarks`` maps patient
-            identifier -> watermark (``None`` where unknown) so the caller can
-            reuse it instead of re-querying per patient. ``out_of_order`` lists
+            ``(watermarks, out_of_order)``. ``watermarks`` maps patient FHIR
+            id -> watermark (``None`` where unknown) so the caller can reuse
+            it instead of re-querying per patient — by FHIR id, not identifier,
+            so a patient named by two of its identifiers has one watermark.
+            ``out_of_order`` lists
             one :class:`~cavell_client.models.OutOfOrderDocument` per backdated
             document, whose ``document_index`` is that document's position in
             ``documents``. Equal dates count as in-order — dates are
@@ -1586,21 +1694,23 @@ class IngestionPipeline:
         if known is None:
             for patient_id in {d.patient_identifier for d in documents}:
                 fhir_id = self._id_map.get((IDENTIFIER_SYSTEM, patient_id))
-                if fhir_id is None:
+                if fhir_id is None or fhir_id in watermarks:
                     continue
                 try:
                     latest = self._fhir.get_latest_document_date(fhir_id)
-                    watermarks[patient_id] = latest
+                    watermarks[fhir_id] = latest
                 except Exception as e:
                     logger.warning(
                         f"Failed to fetch latest document date for patient "
                         f"'{patient_id}' (chronology check skipped): {e}"
                     )
-                    watermarks[patient_id] = None
+                    watermarks[fhir_id] = None
 
         out_of_order: list[OutOfOrderDocument] = []
         for index, doc in enumerate(documents):
-            watermark = watermarks.get(doc.patient_identifier)
+            watermark = watermarks.get(
+                self._id_map.get((IDENTIFIER_SYSTEM, doc.patient_identifier), "")
+            )
             if watermark is not None and str(doc.date) < watermark:
                 out_of_order.append(
                     OutOfOrderDocument(
@@ -1724,6 +1834,7 @@ class IngestionPipeline:
             # Validate everything before the first batch spends. This is also
             # the only place per-patient document_id uniqueness can be enforced
             # across the whole dataset — extract() sees one batch at a time.
+            self._resolve_unseeded_patients(documents)
             documents, _, rejected = self._validate_documents(list(documents))
             run.reject(rejected)
             all_outcomes = [r.to_outcome() for r in rejected]
@@ -1734,7 +1845,9 @@ class IngestionPipeline:
             # the same reason: a duplicate pair split across two batches is
             # only visible to the pass that sees the whole dataset.
             if dedupe_content:
-                documents, duplicates = _dedupe_documents_by_content(documents)
+                documents, duplicates = _dedupe_documents_by_content(
+                    documents, patient_key=self._patient_key
+                )
                 if duplicates:
                     logger.warning(
                         f"extract_all: skipping {duplicates} document(s) whose "
@@ -1984,11 +2097,13 @@ class IngestionPipeline:
             run.reject(rejections)
 
         scan = self._scan_document_keys(source, mapping, patient_cols)
-        pending, watermarks, demographics = self._pending_documents(
+        pending, watermarks, demographics, repeats = self._pending_documents(
             scan.keys, scan.demographics
         )
         report.rows_scanned = scan.rows
-        report.already_extracted = run.stats.skipped = len(scan.keys) - len(pending)
+        report.already_extracted = run.stats.skipped = (
+            len(scan.keys) - len(pending) - len(repeats)
+        )
         extracted_same_day = (
             self._extracted_same_day(scan.keys, pending) if dedupe_content else {}
         )
@@ -1996,7 +2111,7 @@ class IngestionPipeline:
         held = [scan.held[k.row] for k in pending if k.row in scan.held]
         if held:
             pending = [k for k in pending if k.row not in scan.held]
-        reject(sorted(scan.rejected + held, key=lambda r: r.index or 0))
+        reject(sorted(scan.rejected + held + repeats, key=lambda r: r.index or 0))
         report.pending = len(pending)
         del scan
         logger.info(
@@ -2006,7 +2121,7 @@ class IngestionPipeline:
         )
 
         n_batches = (len(pending) + batch_size - 1) // batch_size
-        content_seen: set[tuple[str, str, bytes]] = set()
+        content_seen: set[tuple[Any, str, bytes]] = set()
         for n, start in enumerate(range(0, len(pending), batch_size), 1):
             batch = pending[start : start + batch_size]
             logger.info(
@@ -2025,14 +2140,20 @@ class IngestionPipeline:
                 # count as seen, so a copy of one is not extracted either.
                 earlier = [
                     k
-                    for day in dict.fromkeys((k.patient, k.date) for k in batch)
+                    for day in dict.fromkeys(
+                        (self._patient_key(k.patient), k.date) for k in batch
+                    )
                     for k in extracted_same_day.pop(day, [])
                 ]
                 if earlier:
                     _dedupe_documents_by_content(
-                        self._fetch_documents(source, mapping, earlier), content_seen
+                        self._fetch_documents(source, mapping, earlier),
+                        content_seen,
+                        self._patient_key,
                     )
-                docs, dropped = _dedupe_documents_by_content(docs, content_seen)
+                docs, dropped = _dedupe_documents_by_content(
+                    docs, content_seen, self._patient_key
+                )
                 report.duplicates_skipped += dropped
             # skip_processed=False and pre-fetched watermarks: the bulk scans
             # already know what is done, so a batch makes no per-patient FHIR
@@ -2125,19 +2246,21 @@ class IngestionPipeline:
         scan.keys = [k for i, k in enumerate(keys) if not i or keys[i - 1][:2] != k[:2]]
         return scan
 
-    @staticmethod
     def _extracted_same_day(
-        keys: "list[_RowKey]", pending: "list[_RowKey]"
-    ) -> "dict[tuple[str, str], list[_RowKey]]":
+        self, keys: "list[_RowKey]", pending: "list[_RowKey]"
+    ) -> "dict[tuple[tuple[str, str], str], list[_RowKey]]":
         """The already-extracted documents dated on a pending document's
-        day, by ``(patient, date)`` — the only ones a pending document can
-        duplicate."""
-        days = {(k.patient, k.date) for k in pending}
+        day, by ``(patient key, date)`` — the only ones a pending document can
+        duplicate. Per resolved patient (:meth:`_patient_key`), so a copy
+        filed under another of the patient's identifiers is found too."""
+        patient_key = self._patient_key
+        days = {(patient_key(k.patient), k.date) for k in pending}
         pending_rows = {k.row for k in pending}
-        found: dict[tuple[str, str], list[_RowKey]] = {}
+        found: dict[tuple[tuple[str, str], str], list[_RowKey]] = {}
         for k in keys:
-            if (k.patient, k.date) in days and k.row not in pending_rows:
-                found.setdefault((k.patient, k.date), []).append(k)
+            day = (patient_key(k.patient), k.date)
+            if day in days and k.row not in pending_rows:
+                found.setdefault(day, []).append(k)
         return found
 
     @staticmethod
@@ -2160,13 +2283,23 @@ class IngestionPipeline:
 
     def _pending_documents(
         self, keys: "list[_RowKey]", demographics: dict[str, dict[str, str]]
-    ) -> "tuple[list[_RowKey], dict[str, str | None], dict[str, dict[str, str]]]":
+    ) -> tuple[
+        list[_RowKey],
+        dict[str, str | None],
+        dict[str, dict[str, str]],
+        list[DocumentRejection],
+    ]:
         """Step 2 of :meth:`extract_from_database`: two bulk FHIR scans decide
         what is already done.
 
-        Registers the patients that already exist, and returns
-        ``(pending keys in date order, chronology watermark per existing
-        patient, demographics of the patients still to seed)``.
+        Registers the patients that already exist — found by any identifier
+        they carry, whatever its system — and returns ``(pending keys in date
+        order, chronology watermark per existing patient by FHIR id,
+        demographics of the patients still to seed, rejections)``.
+
+        A patient may appear in the table under several of its identifiers.
+        Its documents are then one set: a ``document_id`` used under two of
+        them is one document, extracted once and rejected where it repeats.
         """
         patient_ids = self._fhir.list_patient_ids()
         done = self._fhir.list_document_keys()
@@ -2174,19 +2307,49 @@ class IngestionPipeline:
         for (fhir_id, _), date in done.items():
             if date > latest.get(fhir_id, ""):
                 latest[fhir_id] = date
-        pending = [
-            k for k in keys if (patient_ids.get(k.patient), k.document) not in done
-        ]
-        pending.sort(key=lambda k: (k.date, k.row))
+        self._register_patients(patient_ids, demographics)
 
         watermarks: dict[str, str | None] = {}
+        shared: set[str] = set()  # FHIR ids the table reaches by 2+ identifiers
         for pid in demographics:
             fhir_id = patient_ids.get(pid)
+            if fhir_id is None:
+                continue
+            if fhir_id in watermarks:
+                shared.add(fhir_id)
+            watermarks[fhir_id] = latest.get(fhir_id) or None
+
+        pending: list[_RowKey] = []
+        repeats: list[DocumentRejection] = []
+        # (FHIR id, document_id) -> the identifier whose row is extracted;
+        # only for the shared patients, so it stays small.
+        claimed: dict[tuple[str, str], str] = {}
+        for k in keys:
+            fhir_id = patient_ids.get(k.patient)
             if fhir_id is not None:
-                self._id_map[(IDENTIFIER_SYSTEM, pid)] = fhir_id
-                watermarks[pid] = latest.get(fhir_id) or None
-        to_seed = {p: d for p, d in demographics.items() if p not in patient_ids}
-        return pending, watermarks, to_seed
+                if (fhir_id, k.document) in done:
+                    continue
+                if fhir_id in shared:
+                    first = claimed.setdefault((fhir_id, k.document), k.patient)
+                    if first != k.patient:
+                        repeats.append(
+                            k.rejection(
+                                f"duplicate document_id '{k.document}' for patient "
+                                f"'{k.patient}': '{first}' identifies the same "
+                                f"patient and has a document with this id, which "
+                                f"is kept"
+                            )
+                        )
+                        continue
+            pending.append(k)
+        pending.sort(key=lambda k: (k.date, k.row))
+
+        to_seed = {
+            p: d
+            for p, d in demographics.items()
+            if p not in patient_ids and p not in patient_ids.ambiguous
+        }
+        return pending, watermarks, to_seed, repeats
 
     def _load_batch(
         self,
@@ -2260,6 +2423,9 @@ class IngestionPipeline:
         resources: list[tuple[str, dict]] = []
         for pid in sorted(set(identifiers)):
             if (IDENTIFIER_SYSTEM, pid) in self._id_map:
+                continue
+            if problem := self._ambiguous_patients.get(pid):
+                failures[pid] = ("reference", problem)
                 continue
             values: dict[str, Any] = {
                 f: v for f, v in demographics.get(pid, {}).items() if v
@@ -2338,9 +2504,10 @@ class IngestionPipeline:
         document_id)`` to the row number reported for each failure; without
         it the position in ``documents`` is used.
 
-        ``watermarks`` — each patient's newest persisted document date, from
-        a bulk scan — replaces the per-patient FHIR lookups (patient exists,
-        newest document) and is kept up to date in place as documents land.
+        ``watermarks`` — each patient's newest persisted document date by
+        FHIR id, from a bulk scan — replaces the per-patient FHIR lookups
+        (patient exists, newest document) and is kept up to date in place as
+        documents land.
         """
         if self._phase not in (_Phase.PATIENTS_SEEDED, _Phase.EXTRACTING):
             raise RuntimeError(
@@ -2364,6 +2531,10 @@ class IngestionPipeline:
         if not self._key_checked:
             self._api.check_connection()
             self._key_checked = True
+
+        # Before anything keys on the patient: a document may name it by an
+        # identifier this pipeline did not seed.
+        self._resolve_unseeded_patients(documents)
 
         # Resume filtering: skip already-processed documents
         skipped = 0
@@ -2400,10 +2571,13 @@ class IngestionPipeline:
         # Build index for original document positions
         doc_indices = {id(doc): i for i, doc in enumerate(all_docs)}
 
-        # Group by patient and sort by date
+        # Group by patient and sort by date. By FHIR id, not identifier: a
+        # patient named by two of its identifiers must stay one timeline on
+        # one worker, never two extracted concurrently against each other.
         by_patient: dict[str, list[Document]] = defaultdict(list)
         for doc in documents:
-            by_patient[doc.patient_identifier].append(doc)
+            fhir_id = self._resolve_id(IDENTIFIER_SYSTEM, doc.patient_identifier)
+            by_patient[fhir_id].append(doc)
 
         # Kept even though extract_all() pre-sorts globally: extract() is a
         # public entry point in its own right, and the per-patient watermark
@@ -2412,23 +2586,26 @@ class IngestionPipeline:
         # Compare date sequences, not documents — a stable sort reorders iff the
         # key sequence was out of order, so this is equivalent without
         # deep-comparing note text.
-        for patient_id, docs in by_patient.items():
+        for fhir_id, docs in by_patient.items():
             sorted_docs = sorted(docs, key=lambda d: d.date)
             if [d.date for d in sorted_docs] != [d.date for d in docs]:
-                logger.info(f"Reordered documents for patient '{patient_id}' by date")
-            by_patient[patient_id] = sorted_docs
+                logger.info(
+                    f"Reordered documents for patient "
+                    f"'{docs[0].patient_identifier}' by date"
+                )
+            by_patient[fhir_id] = sorted_docs
 
         # Verify all patients still exist on FHIR before spending on extraction
         # — unless the caller's bulk scan (which gave the watermarks) just did.
         if watermarks is None:
-            for patient_id in by_patient:
-                fhir_id = self._resolve_id(IDENTIFIER_SYSTEM, patient_id)
+            for fhir_id, docs in by_patient.items():
                 try:
                     self._fhir.get_patient(fhir_id)
                 except PatientNotFoundError:
                     raise RuntimeError(
-                        f"Patient '{patient_id}' (FHIR id {fhir_id}) no longer "
-                        f"exists on the FHIR server — re-run seed() to restore it"
+                        f"Patient '{docs[0].patient_identifier}' (FHIR id "
+                        f"{fhir_id}) no longer exists on the FHIR server — "
+                        f"re-run seed() to restore it"
                     ) from None
 
         # Identify reverse-chronological documents so the run can be logged,
@@ -2470,14 +2647,14 @@ class IngestionPipeline:
 
         # Process patients concurrently, limited by max_concurrency
         def process_patient(
-            patient_identifier: str, docs: list[Document]
+            patient_fhir_id: str, docs: list[Document]
         ) -> list[IngestionOutcome]:
             outcomes = []
             # Per-patient chronology watermark: the newest already-persisted
             # document date, fetched once by _check_chronology above. None means
             # it could not be determined (fail-open) or the patient has no
             # processed documents yet.
-            watermark = watermarks.get(patient_identifier)
+            watermark = watermarks.get(patient_fhir_id)
             for doc in docs:
                 if abort_event.is_set():
                     break
@@ -2500,7 +2677,7 @@ class IngestionPipeline:
                     # rest of the timeline predates that path.)
                     logger.warning(
                         f"Document {outcome.document_id or '<no id>'} failed for "
-                        f"patient '{patient_identifier}'; continuing with the "
+                        f"patient '{doc.patient_identifier}'; continuing with the "
                         f"remaining document(s)"
                     )
             # Newer documents may have persisted after a failure. Publish the
@@ -2508,7 +2685,7 @@ class IngestionPipeline:
             # of an older failure onto the split-context path. Safe unlocked:
             # one worker per patient, and the deferred pass starts only after
             # every worker has returned.
-            watermarks[patient_identifier] = watermark
+            watermarks[patient_fhir_id] = watermark
             return outcomes
 
         def run_batches(
@@ -2555,9 +2732,10 @@ class IngestionPipeline:
         if transient_failures:
             deferred: dict[str, list[Document]] = defaultdict(list)
             for o in transient_failures:
-                deferred[o.patient_identifier].append(all_docs[o.document_index])
-            for pid in deferred:
-                deferred[pid] = sorted(deferred[pid], key=lambda d: d.date)
+                fhir_id = self._resolve_id(IDENTIFIER_SYSTEM, o.patient_identifier)
+                deferred[fhir_id].append(all_docs[o.document_index])
+            for fhir_id in deferred:
+                deferred[fhir_id] = sorted(deferred[fhir_id], key=lambda d: d.date)
             n_docs = sum(len(v) for v in deferred.values())
             logger.info(
                 f"Deferred retry: re-running {n_docs} document(s) across "
