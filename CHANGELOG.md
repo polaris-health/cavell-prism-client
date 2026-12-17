@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-17
+
 ### Changed
 
 - **A patient is found by any identifier on its FHIR Patient resource, not
