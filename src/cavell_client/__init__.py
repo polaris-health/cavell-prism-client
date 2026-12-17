@@ -23,6 +23,7 @@ from cavell_client.labs import (
     LabResult,
 )
 from cavell_client.models import (
+    AmbiguousPatientError,
     CavellAPIError,
     CavellAuthError,
     CavellError,
@@ -41,6 +42,7 @@ from cavell_client.reporting import FailureCategory, FailureRecord
 __all__ = [
     "CavellClient",
     "CavellError",
+    "AmbiguousPatientError",
     "CavellAPIError",
     "CavellAuthError",
     "CavellGatewayUnavailableError",

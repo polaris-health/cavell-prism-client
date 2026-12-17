@@ -19,7 +19,6 @@ from cavell_client.fhir import (
 )
 from tests.helpers import API_URL, mock_api_preflight
 
-PATIENT_SYSTEM_ENCODED = quote(IDENTIFIER_SYSTEM, safe="")
 ENCOUNTER_SYSTEM_ENCODED = quote(ENCOUNTER_IDENTIFIER_SYSTEM, safe="")
 PRACTITIONER_SYSTEM_ENCODED = quote(PRACTITIONER_IDENTIFIER_SYSTEM, safe="")
 
@@ -39,14 +38,29 @@ def _result(**overrides) -> LabResult:
     return LabResult(**base)
 
 
-def mock_patient_lookup(httpx_mock, mrn, fhir_id, repeat=False):
-    """Mock the identifier search find_patient_by_identifier runs."""
-    entry = (
-        [{"resource": {"resourceType": "Patient", "id": fhir_id}}] if fhir_id else []
-    )
+def mock_patient_lookup(
+    httpx_mock, mrn, fhir_id, repeat=False, system=IDENTIFIER_SYSTEM, others=()
+):
+    """Mock the identifier search find_patient_by_identifier runs.
+
+    The search names no identifier system, so the patient is found by ``mrn``
+    whatever ``system`` it carries it under. ``others`` are further patients
+    carrying ``mrn``, as ``(fhir_id, system)`` pairs.
+    """
+    entry = [
+        {
+            "resource": {
+                "resourceType": "Patient",
+                "id": patient_id,
+                "identifier": [{"system": patient_system, "value": mrn}],
+            }
+        }
+        for patient_id, patient_system in ((fhir_id, system), *others)
+        if patient_id
+    ]
     httpx_mock.add_response(
         method="GET",
-        url=f"{FHIR}/Patient?identifier={PATIENT_SYSTEM_ENCODED}%7C{mrn}",
+        url=f"{FHIR}/Patient?identifier={mrn}",
         json={"resourceType": "Bundle", "entry": entry},
         repeat=repeat,
     )
@@ -327,6 +341,52 @@ def test_unknown_patient_rejects_all_rows_without_api_call(httpx_mock, client):
         (0, "reference", "unknown patient 'MRN-404'"),
         (1, "reference", "unknown patient 'MRN-404'"),
     ]
+    assert not any(
+        str(r.url).endswith("/ingest/lab-results") for r in httpx_mock.get_requests()
+    )
+
+
+def test_patient_found_by_an_identifier_of_another_system(httpx_mock, client):
+    """A former hospital number on the Patient finds it like the MRN does."""
+    mock_api_preflight(httpx_mock)
+    mock_patient_lookup(httpx_mock, "H-0050", "pat-1", system="urn:example:hospital")
+    mock_ingest_endpoint(httpx_mock, _api_response(["LAB-1"]))
+    mock_transaction(httpx_mock, ["201 Created"])
+
+    outcome = LabIngestionPipeline(client).ingest(
+        [_result(patient_identifier="H-0050")]
+    )
+
+    assert outcome.accepted == 1
+    ingest_request = next(
+        r
+        for r in httpx_mock.get_requests()
+        if str(r.url).endswith("/ingest/lab-results")
+    )
+    assert json.loads(ingest_request.content)["patient_id"] == "pat-1"
+
+
+def test_identifier_carried_by_two_patients_rejects_rows_without_api_call(
+    httpx_mock, client
+):
+    """Picking one of them could store the results under the wrong person."""
+    mock_api_preflight(httpx_mock)
+    mock_patient_lookup(
+        httpx_mock,
+        "H-0050",
+        "pat-1",
+        system="urn:example:hospital",
+        others=[("pat-2", "urn:example:hospital")],
+    )
+
+    outcome = LabIngestionPipeline(client).ingest(
+        [_result(patient_identifier="H-0050")]
+    )
+
+    assert outcome.accepted == 0
+    [rejection] = outcome.rejected
+    assert rejection.stage == "reference"
+    assert "'H-0050' matches 2 patients (FHIR ids pat-1, pat-2)" in rejection.reason
     assert not any(
         str(r.url).endswith("/ingest/lab-results") for r in httpx_mock.get_requests()
     )

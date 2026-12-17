@@ -227,7 +227,7 @@ with CavellClient(
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `identifier` | `str` | Yes | Patient identifier (e.g., MRN) |
+| `identifier` | `str` | Yes | Patient identifier (e.g., MRN). Written as the patient's `urn:cavell:patient` identifier; see [Patients with Several Identifiers](#patients-with-several-identifiers) |
 | `name` | `str` | No | Patient name |
 | `birth_date` | `str` | No | ISO date (e.g., `"1990-01-15"`) |
 | `gender` | `str` | No | FHIR gender code |
@@ -239,7 +239,7 @@ with CavellClient(
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `text` | `str` | Yes | Clinical text |
-| `patient_identifier` | `str` | Yes | Patient identifier (e.g., MRN) |
+| `patient_identifier` | `str` | Yes | Any identifier the patient carries in FHIR (e.g., MRN); see [Patients with Several Identifiers](#patients-with-several-identifiers) |
 | `date` | `str` or `date` | Yes | ISO date (`"2024-01-15"`) or `datetime.date`, normalized to `YYYY-MM-DD` on construction. Drives chronological ordering, and is sent to the API as the `document_date` payload field |
 | `document_id` | `str` | Yes | Your identifier for this document, stamped on the DocumentReference. Keyword-only. Everything that makes re-running safe keys on it — the resume filter, the chronology watermark, and failure reporting |
 | `organization_identifier` | `str` | No | Org identifier — falls back to `default_organization` if omitted |
@@ -283,6 +283,70 @@ After extraction, the SDK matches practitioners found in the text to those seede
 Matching uses identifier first (exact match), then falls back to family name + given name scoped to the document's organization.
 
 Practitioner resources are always removed from the persisted bundle — only clinical resources (Conditions, MedicationRequests, etc.) are written to FHIR with correct practitioner references.
+
+## Patients with Several Identifiers
+
+A hospital can know one patient under several numbers: the current one, and
+the ones it replaced. If your FHIR server keeps them all on the Patient
+resource, a note or lab result filed under any of them finds that patient.
+
+`seed()` writes the identifier you give it under the system
+`urn:cavell:patient`. Anything else may add further entries to the same
+Patient, under any system:
+
+```json
+{
+  "resourceType": "Patient",
+  "identifier": [
+    { "system": "urn:cavell:patient", "value": "MRN-12345" },
+    { "use": "official", "system": "urn:example:hospital:patient-number", "value": "MRN-12345" },
+    { "use": "old", "system": "urn:example:hospital:patient-number", "value": "MRN-00077" }
+  ]
+}
+```
+
+Wherever the SDK takes a patient identifier — `Document.patient_identifier`,
+`LabResult.patient_identifier`, `Patient.identifier`,
+`client.find_patient_id()` — it looks at **every entry of
+`Patient.identifier`**, whatever its `system` (or without one) and whatever
+its `use`. A document for `MRN-00077` above is extracted into the same patient
+as one for `MRN-12345`, against the same history. Values are compared exactly.
+
+**When several patients carry the value:**
+
+| The value is… | Result |
+|---------------|--------|
+| the `urn:cavell:patient` identifier of one patient | That patient, even if another patient carries the same value under a different system |
+| carried by exactly one patient, under any other system | That patient |
+| carried by several patients, none under `urn:cavell:patient` | Ambiguous. Documents and lab rows naming it are rejected (`category="reference"`), `seed()` skips it with a warning, and `find_patient_id()` raises `AmbiguousPatientError`. Nothing is read from or written to either patient |
+| carried by nobody | Unknown: rejected by `extract()` / `extract_all()` and the lab pipeline, created by `extract_from_database()` |
+
+**What this means for a run:**
+
+- **One patient, one timeline.** Documents filed under different identifiers of
+  the same patient are extracted one after another in date order, like any
+  other documents of one patient.
+- **`document_id` is unique per patient, across all its identifiers.** The same
+  `document_id` under two identifiers of one patient is one document: the
+  first is extracted, the repeat is skipped as already processed or rejected
+  as a duplicate. If your document ids restart for each patient number, make
+  them unique first (for example by prefixing the number).
+- **`seed()` keeps identifiers it did not write.** Seeding a patient that is
+  already in FHIR updates it and writes its other identifiers back unchanged.
+- **Seeding a former number creates nobody.** A `Patient` whose identifier
+  only matches an existing patient under another system *is* that patient:
+  nothing is written, and the existing record is left as it is.
+- **Add an identifier before the first run that uses it.**
+  `extract_from_database()` creates a patient for a number nobody carries
+  yet. That number is then the new patient's own `urn:cavell:patient`
+  identifier, and keeps meaning that patient even if you later add it to
+  another Patient as a former number.
+- **Outcomes report what you sent.** `patient_identifier` on outcomes,
+  rejections and failure records is the identifier from your row, not the one
+  the patient was seeded with.
+
+To seed patients `seed()` first looks each one up: one search per patient for
+up to 50 patients, one scan of all Patient resources beyond that.
 
 ## Ordering and Dates
 
@@ -442,7 +506,9 @@ pipeline.seed(
 Problems with an individual document never stop the run. `extract()` and
 `extract_all()` **reject** — do not send, and report — a document that:
 
-- references a patient, organization or practitioner that was never seeded,
+- references an organization or practitioner that was never seeded, or a
+  patient that is not in FHIR under any identifier — or under an
+  [identifier several patients carry](#patients-with-several-identifiers) —
   or has no organization and the pipeline no `default_organization`
   (`category="reference"`);
 - repeats an earlier document's `document_id` for the same patient — the first

@@ -3,14 +3,16 @@
 import datetime
 import json
 import logging
+import re
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from typing import Any
 from urllib.parse import urlparse
 
 import httpx
 
 from cavell_client.models import (
+    AmbiguousPatientError,
     FHIRAuthError,
     FHIRConnectionError,
     PatientNotFoundError,
@@ -19,7 +21,9 @@ from cavell_client.models import (
 
 logger = logging.getLogger(__name__)
 
-# Patient identifier system for linking resources
+#: Identifier system the client writes on every Patient it creates. Lookups
+#: accept an identifier under *any* system (see :func:`index_patients`); this
+#: one only decides which patient a value means when several carry it.
 IDENTIFIER_SYSTEM = "urn:cavell:patient"
 DOCUMENT_IDENTIFIER_SYSTEM = "urn:cavell:document"
 ORGANIZATION_IDENTIFIER_SYSTEM = "urn:cavell:organization"
@@ -38,6 +42,10 @@ _BULK_PAGE_SIZE = 1000
 #: that caps pages at 50. Reaching it raises: a partial scan would make the
 #: pipelines re-extract documents that are already done.
 _BULK_MAX_PAGES = 1_000_000
+#: Up to this many patients, :meth:`FHIRClient.resolve_patients` looks each
+#: one up with its own search; beyond it, one scan of every Patient is
+#: cheaper than that many round trips.
+_PATIENT_LOOKUP_LIMIT = 50
 
 # Default resource types to fetch for context. Every entry here must be a type
 # the extraction API actually reads (its ``CONTEXT_SLOTS`` map) — anything else
@@ -149,6 +157,125 @@ def _id_sort_key(resource_id: object) -> tuple[int, int, str]:
     if text.isdecimal():
         return (0, int(text), text)
     return (1, 0, text)
+
+
+def _escape_search_value(value: str) -> str:
+    """Escape the characters that are syntax inside a FHIR search value.
+
+    Unescaped, ``A|B`` reads as "code B in system A" and ``A,B`` as "A or B",
+    so an identifier holding either would never match itself.
+    """
+    return re.sub(r"([\\,|$])", r"\\\1", value)
+
+
+class PatientIndex(dict[str, str]):
+    """Identifier value -> FHIR ``Patient.id``, over every identifier system.
+
+    Built by :func:`index_patients`, which holds the matching rule. A value
+    the rule cannot settle is absent from the mapping and listed in
+    :attr:`ambiguous` instead.
+    """
+
+    def __init__(
+        self,
+        ids: "Mapping[str, str] | None" = None,
+        ambiguous: "Mapping[str, tuple[str, ...]] | None" = None,
+        identifiers: "Mapping[str, list[dict]] | None" = None,
+    ) -> None:
+        super().__init__(ids or {})
+        #: Value -> the FHIR ids of the several patients carrying it, none
+        #: of them as its ``urn:cavell:patient`` identifier.
+        self.ambiguous: dict[str, tuple[str, ...]] = dict(ambiguous or {})
+        #: FHIR id -> that patient's identifier entries, kept only for the
+        #: patients the caller asked about.
+        self.identifiers: dict[str, list[dict]] = dict(identifiers or {})
+
+    def problem(self, identifier: str) -> str | None:
+        """Why ``identifier`` cannot be resolved, if it is ambiguous."""
+        patient_ids = self.ambiguous.get(identifier)
+        if patient_ids is None:
+            return None
+        return str(AmbiguousPatientError(identifier, patient_ids))
+
+
+def index_patients(
+    resources: Iterable[dict], keep_identifiers_of: Collection[str] = ()
+) -> PatientIndex:
+    """Map every identifier value the Patient ``resources`` carry to a patient.
+
+    This is the one place that decides which patient an identifier means:
+
+    1. Every entry of ``Patient.identifier`` counts, whatever its ``system``
+       (or without one) and whatever its ``use`` — a hospital number that was
+       replaced still finds the patient it used to belong to.
+    2. A value that is some patient's ``urn:cavell:patient`` identifier means
+       that patient, even when another patient carries the same value under a
+       different system. Should two patients carry it under
+       ``urn:cavell:patient`` — seeding upserts on it, so only a manual write
+       can do that — the smallest id wins, numeric-aware and warned, so every
+       run picks the same one.
+    3. Otherwise the value must belong to exactly one patient. Carried by
+       several, it is ambiguous: left out of the mapping and reported in
+       :attr:`PatientIndex.ambiguous`.
+
+    Values are compared exactly, as FHIR token searches do.
+
+    Args:
+        resources: Patient resources; only ``id`` and ``identifier`` are read.
+        keep_identifiers_of: Identifier values whose patient's whole
+            identifier list is kept in :attr:`PatientIndex.identifiers`.
+    """
+    wanted = (
+        keep_identifiers_of
+        if isinstance(keep_identifiers_of, (set, frozenset))
+        else set(keep_identifiers_of)
+    )
+    primary: dict[str, str] = {}
+    other: dict[str, str] = {}
+    duplicated: dict[str, set[str]] = {}
+    ambiguous: dict[str, set[str]] = {}
+    identifiers: dict[str, list[dict]] = {}
+    for resource in resources:
+        if not isinstance(resource, dict) or not resource.get("id"):
+            continue
+        patient_id = str(resource["id"])
+        entries = [
+            entry
+            for entry in resource.get("identifier") or []
+            if isinstance(entry, dict)
+        ]
+        for entry in entries:
+            value = entry.get("value")
+            if not isinstance(value, str) or not value:
+                continue
+            if value in wanted:
+                identifiers[patient_id] = entries
+            if entry.get("system") == IDENTIFIER_SYSTEM:
+                known = primary.setdefault(value, patient_id)
+                if known != patient_id:
+                    duplicated.setdefault(value, {known}).add(patient_id)
+                    primary[value] = min(known, patient_id, key=_id_sort_key)
+            else:
+                known = other.setdefault(value, patient_id)
+                if known != patient_id:
+                    ambiguous.setdefault(value, {known}).add(patient_id)
+    for value, patient_ids in duplicated.items():
+        logger.warning(
+            f"{len(patient_ids)} Patients carry {IDENTIFIER_SYSTEM} identifier "
+            f"'{value}'; using the oldest "
+            f"({', '.join(sorted(patient_ids, key=_id_sort_key))})"
+        )
+    ids = {value: pid for value, pid in other.items() if value not in ambiguous}
+    ids.update(primary)
+    return PatientIndex(
+        ids,
+        {
+            value: tuple(sorted(patient_ids, key=_id_sort_key))
+            for value, patient_ids in ambiguous.items()
+            if value not in primary
+        },
+        identifiers,
+    )
 
 
 def _strip_context_noise(resources: list[dict]) -> None:
@@ -552,18 +679,65 @@ class FHIRClient:
                 if ident.get("system") == system and ident.get("value"):
                     yield ident["value"], subject, resource
 
-    def list_patient_ids(self) -> dict[str, str]:
-        """Map every seeded patient identifier (MRN) to its FHIR Patient.id.
+    def list_patient_ids(
+        self, keep_identifiers_of: Collection[str] = ()
+    ) -> PatientIndex:
+        """Map every patient identifier on the server to its FHIR Patient.id.
 
-        One bulk scan instead of one lookup per patient. Used by the database
-        pipelines to find which patients exist.
+        One bulk scan of every Patient instead of one lookup per patient. Used
+        by the database pipelines to find which patients exist. Identifiers
+        under any system count; :func:`index_patients` holds the rule, and
+        values it cannot settle are in :attr:`PatientIndex.ambiguous`.
+
+        Args:
+            keep_identifiers_of: Passed to :func:`index_patients`.
+
+        Raises:
+            FHIRConnectionError: If the scan cannot be completed.
         """
-        return {
-            value: resource.get("id", "")
-            for value, _, resource in self._scan_identifiers(
-                "Patient", IDENTIFIER_SYSTEM, "identifier"
-            )
-        }
+        params = {"_elements": "identifier", "_count": str(_BULK_PAGE_SIZE)}
+        return index_patients(
+            (
+                entry.get("resource") or {}
+                for entry in self._iter_bundle_entries(
+                    "GET", "/Patient", params=params, max_pages=_BULK_MAX_PAGES
+                )
+            ),
+            keep_identifiers_of,
+        )
+
+    def resolve_patients(self, identifiers: Collection[str]) -> PatientIndex:
+        """Look up the patients these ``identifiers`` belong to.
+
+        The same answers :meth:`find_patient_by_identifier` gives one at a
+        time — and, up to ``_PATIENT_LOOKUP_LIMIT`` identifiers, obtained that
+        way. Beyond it one scan of every Patient replaces the lookups.
+
+        Returns:
+            A :class:`PatientIndex` holding the identifiers that resolved, the
+            ambiguous ones in ``ambiguous``, and each found patient's
+            identifier entries in ``identifiers``. With the scan it also maps
+            identifiers that were not asked about.
+        """
+        wanted = set(identifiers)
+        if len(wanted) > _PATIENT_LOOKUP_LIMIT:
+            return self.list_patient_ids(keep_identifiers_of=wanted)
+        index = PatientIndex()
+        for identifier in sorted(wanted):
+            try:
+                found = self.find_patient_by_identifier(identifier)
+            except AmbiguousPatientError as e:
+                index.ambiguous[identifier] = e.patient_ids
+                continue
+            if found is not None:
+                patient_id, resource = found
+                index[identifier] = patient_id
+                index.identifiers[patient_id] = [
+                    entry
+                    for entry in resource.get("identifier") or []
+                    if isinstance(entry, dict)
+                ]
+        return index
 
     def list_document_keys(self) -> dict[tuple[str, str], str]:
         """Every processed document: ``(patient FHIR id, document_id)`` ->
@@ -1183,24 +1357,41 @@ class FHIRClient:
     def find_patient_by_identifier(self, identifier: str) -> tuple[str, dict] | None:
         """Search for Patient by identifier, return (id, resource) if found.
 
+        The patient is found by any entry of its ``identifier`` list, whatever
+        the identifier system — the ``urn:cavell:patient`` one seeding writes,
+        or a current or former hospital number another system added.
+        :func:`index_patients` holds the rule for a value several patients
+        carry.
+
         Args:
-            identifier: Hospital's patient identifier (MRN)
+            identifier: One of the patient's identifiers (e.g. an MRN)
 
         Returns:
             Tuple of (Patient.id, Patient resource) if found, None otherwise
+
+        Raises:
+            AmbiguousPatientError: If several patients carry ``identifier``
+                and none of them as its ``urn:cavell:patient`` identifier.
         """
-        response = self._make_request(
-            "GET",
-            "/Patient",
-            params={"identifier": f"{IDENTIFIER_SYSTEM}|{identifier}"},
-        )
-        bundle = response.json()
-        entries = bundle.get("entry", [])
-        if not entries:
+        if not identifier:
+            return None  # an empty search value would match every patient
+        matches: dict[str, dict] = {}
+        for entry in self._iter_bundle_entries(
+            "GET", "/Patient", params={"identifier": _escape_search_value(identifier)}
+        ):
+            resource = entry.get("resource") or {}
+            if resource.get("resourceType") == "Patient" and resource.get("id"):
+                matches[str(resource["id"])] = resource
+        # Indexing the matches applies the rule and, as it only maps values
+        # the resources really carry, ignores anything a server matched loosely.
+        index = index_patients(matches.values())
+        if identifier in index.ambiguous:
+            raise AmbiguousPatientError(identifier, index.ambiguous[identifier])
+        patient_id = index.get(identifier)
+        if patient_id is None:
             logger.debug(f"Patient not found for identifier: {identifier}")
             return None
-        resource = entries[0]["resource"]
-        return resource["id"], resource
+        return patient_id, matches[patient_id]
 
     def get_patient(self, patient_id: str) -> dict:
         """Get a Patient resource by ID.
@@ -1260,6 +1451,8 @@ class FHIRClient:
 
         Raises:
             PatientNotFoundError: If patient_id not found
+            AmbiguousPatientError: If identifier matches several patients
+                (see :meth:`find_patient_by_identifier`)
         """
         # Case 1: patient_id provided - verify exists
         if patient_id:

@@ -69,6 +69,11 @@ n = client.count_resources("Patient")
 fhir_id = client.find_patient_id("MRN-12345")
 ```
 
+Any identifier the patient carries in FHIR finds it, whatever its system. If
+several patients carry the value and none of them as its `urn:cavell:patient`
+identifier, `AmbiguousPatientError` is raised — see
+[Patients with Several Identifiers](ingestion.md#patients-with-several-identifiers).
+
 ### List processed document IDs
 
 ```python
