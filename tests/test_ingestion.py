@@ -4060,6 +4060,40 @@ class TestOutcomeStr:
         )
         assert "[transient]" in str(outcome)
 
+    def test_costs_print_in_credits(self):
+        """The gateway bills in credits, so no printed cost carries a "$"."""
+        from cavell_client.ingestion import (
+            DatabaseExtractionReport,
+            IngestionOutcome,
+            _RunStats,
+        )
+        from cavell_client.models import ExtractResult, UsageStats
+
+        usage = UsageStats(
+            input_tokens=1,
+            output_tokens=1,
+            total_tokens=2,
+            requests=1,
+            estimated_cost=1234.5,
+        )
+        outcome = IngestionOutcome(
+            success=True,
+            patient_identifier="MRN-1",
+            document_index=0,
+            document_id="doc-1",
+            extract_result=ExtractResult(
+                bundle={}, count=1, patient_id="p1", usage=usage
+            ),
+        )
+        lines = [
+            str(outcome),
+            str(DatabaseExtractionReport(total_cost=1234.5)),
+            _RunStats(cost=1234.5).headline("extract"),
+        ]
+        for line in lines:
+            assert "1,234.50 credits" in line, line
+            assert "$" not in line, line
+
 
 class TestDateNormalization:
     """Dates are canonicalized, not just validated (chronology is lexical)."""

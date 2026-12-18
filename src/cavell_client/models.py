@@ -15,6 +15,7 @@ class UsageStats:
     output_tokens: int
     total_tokens: int
     requests: int
+    #: Credits the LLM gateway billed for the extraction, as prism relays it.
     estimated_cost: float
     #: Per-stage, then per-agent token/cost attribution, exactly as the API
     #: returned it (stage -> {..., "breakdown": {label -> {...}}}). Kept as a
