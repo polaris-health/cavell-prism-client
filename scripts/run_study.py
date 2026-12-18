@@ -289,12 +289,12 @@ def run(
                 }
 
                 print(
-                    f"[{completed}/{len(documents)}] (${total_cost:.3f}) "
+                    f"[{completed}/{len(documents)}] ({total_cost:,.2f} credits) "
                     f"{documents[outcome.document_index].document_id} → "
                     f"{r.count} resources, "
                     f"{r.persistence.created if r.persistence else 0} created / "
                     f"{r.persistence.updated if r.persistence else 0} updated"
-                    f"  (${cost:.3f})"
+                    f"  ({cost:,.2f} credits)"
                 )
             else:
                 failed += 1
@@ -305,7 +305,7 @@ def run(
                     "error": outcome.error,
                 }
                 print(
-                    f"[{completed}/{len(documents)}] (${total_cost:.3f}) "
+                    f"[{completed}/{len(documents)}] ({total_cost:,.2f} credits) "
                     f"{documents[outcome.document_index].document_id} FAILED: "
                     f"{outcome.error}"
                 )
@@ -321,7 +321,7 @@ def run(
             f"\nDone in {elapsed:.1f}s. "
             f"{completed - failed}/{completed} succeeded, "
             f"{failed} failed. "
-            f"Total cost: ${total_cost:.3f}"
+            f"Total cost: {total_cost:,.2f} credits"
         )
         print(f"Results saved to {results_path}")
 

@@ -798,14 +798,14 @@ The pipeline tracks totals across all `extract()` calls:
 |----------|------|-------------|
 | `documents_processed` | `int` | Documents successfully extracted |
 | `documents_failed` | `int` | Documents that failed extraction |
-| `total_cost` | `float` | Estimated cost in USD |
+| `total_cost` | `float` | Estimated cost in credits |
 
 ```python
 for outcome in pipeline.extract(documents):
     print(outcome)
 
 print(f"{pipeline.documents_processed} succeeded, {pipeline.documents_failed} failed")
-print(f"Total cost: ${pipeline.total_cost:.3f}")
+print(f"Total cost: {pipeline.total_cost:,.2f} credits")
 ```
 
 Statistics are fully updated when `extract()` returns. They accumulate if you call `extract()` multiple times on the same pipeline.

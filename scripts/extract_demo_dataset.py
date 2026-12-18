@@ -330,7 +330,7 @@ def extract_notes(
         per_doc = stats["cost"] / stats["ok"] if stats["ok"] else 0.0
         bar.update(
             len(outcomes),
-            f"${stats['cost']:.2f} · ${per_doc:.3f}/doc · "
+            f"{stats['cost']:,.2f} credits · {per_doc:,.2f}/doc · "
             f"{stats['resources']} res · {stats['failed']} failed",
         )
 
@@ -530,7 +530,7 @@ def main() -> None:
             print(
                 f"Documents: {n['ok']} extracted, {n['failed']} failed, "
                 f"{n['out_of_order']} via split context; "
-                f"{n['resources']} resources; ${n['cost']:.2f}"
+                f"{n['resources']} resources; {n['cost']:,.2f} credits"
             )
             if note_stats["failed"]:
                 print("  Failed documents are in the log; running again retries them.")

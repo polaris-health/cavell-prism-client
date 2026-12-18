@@ -1006,7 +1006,7 @@ class IngestionOutcome:
         return (
             f"  {label} -> {count} resources"
             f" ({created} new, {updated} updated)"
-            f"  ${cost:.3f}{marker}{partial}"
+            f"  {cost:,.2f} credits{marker}{partial}"
         )
 
     def to_failure(self, row: int | None = None) -> FailureRecord | None:
@@ -1114,7 +1114,7 @@ class DatabaseExtractionReport:
             f"already extracted, {self.extracted:,} extracted now "
             f"({self.partial:,} partial), {len(self.failed):,} failed, "
             f"{len(self.rejected):,} rejected, {self.duplicates_skipped:,} "
-            f"duplicate(s) skipped — estimated cost ${self.total_cost:.2f}"
+            f"duplicate(s) skipped — estimated cost {self.total_cost:,.2f} credits"
         )
 
 
@@ -1181,7 +1181,7 @@ class _RunStats:
         text = (
             f"{what}: {self.extracted} extracted ({self.partial} partial), "
             f"{self.skipped} already processed, {self.failed} failed, "
-            f"{self.rejected} rejected, estimated cost ${self.cost:.2f}"
+            f"{self.rejected} rejected, estimated cost {self.cost:,.2f} credits"
         )
         if aborted_by is not None:
             text += f" — aborted by {type(aborted_by).__name__}: {aborted_by}"
@@ -1295,7 +1295,7 @@ class IngestionPipeline:
 
     @property
     def total_cost(self) -> float:
-        """Cumulative estimated cost (USD) across all extract() calls."""
+        """Cumulative estimated cost, in credits, across all extract() calls."""
         return self._totals.cost
 
     def _resolve_id(self, system: str, identifier: str) -> str:
