@@ -240,7 +240,7 @@ Returned on successful pipeline outcomes.
 | `output_tokens` | `int` | Output tokens generated |
 | `total_tokens` | `int` | Total tokens |
 | `requests` | `int` | Number of API requests |
-| `estimated_cost` | `float` | Estimated cost in USD |
+| `estimated_cost` | `float` | Estimated cost in credits (what the LLM gateway billed) |
 
 ## Timeouts
 

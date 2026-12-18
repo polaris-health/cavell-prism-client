@@ -133,7 +133,7 @@ report = pipeline.extract_from_database(
 )
 print(report)
 # 2,452 rows scanned: 0 already extracted, 2,452 extracted now (0 partial),
-# 0 failed, 0 rejected, 0 duplicate(s) skipped — estimated cost $...
+# 0 failed, 0 rejected, 0 duplicate(s) skipped — estimated cost ... credits
 ```
 
 Run the last call again and it reports `2,452 already extracted, 0 extracted
@@ -636,7 +636,7 @@ The run ends with a summary: counts per outcome, failures per category, then
 every failure grouped by category, up to 200 lines.
 
 ```text
-extract_from_database: 69,410 extracted (12 partial), 3,050,000 already processed, 37 failed, 553 rejected, estimated cost $... — 602 row(s) need attention: data=540, prism_unavailable=30, reference=13, prism_partial=12, fhir_rejected=7
+extract_from_database: 69,410 extracted (12 partial), 3,050,000 already processed, 37 failed, 553 rejected, estimated cost ... credits — 602 row(s) need attention: data=540, prism_unavailable=30, reference=13, prism_partial=12, fhir_rejected=7
 ```
 
 Make sure your application's logging shows `cavell_client` messages, for
@@ -718,7 +718,7 @@ Re-run once it is fixed: nothing is lost or duplicated.
 | `duplicates_skipped` | Pending rows whose text repeats another row's for the same patient and date, whether that row is pending or was extracted in an earlier run |
 | `failed` | `IngestionOutcome`s of documents that were attempted and failed: `category`, `error`, `detail`, `http_status`, `attempts` |
 | `rejected` | `DocumentRejection`s: `index` (row), `document_id`, `patient_identifier`, `reason`, `category` |
-| `total_cost` | Estimated cost of this run |
+| `total_cost` | Estimated cost of this run, in credits |
 | `success` | `True` when nothing failed or was rejected |
 
 `ingest_from_database()` returns the usual

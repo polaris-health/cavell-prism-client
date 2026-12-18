@@ -106,7 +106,7 @@ with CavellClient(
     for outcome in pipeline.extract_all(documents, batch_size=500):
         print(outcome)
 
-    print(f"{pipeline.documents_processed} docs, ${pipeline.total_cost:.2f}")
+    print(f"{pipeline.documents_processed} docs, {pipeline.total_cost:,.2f} credits")
 ```
 
 `columns` maps **SDK field names to your headers**, so nothing in your export
@@ -260,7 +260,9 @@ with CavellClient(
     ):
         print(outcome)
 
-    print(f"Total: {pipeline.documents_processed} docs, ${pipeline.total_cost:.3f}")
+    print(
+        f"Total: {pipeline.documents_processed} docs, {pipeline.total_cost:,.2f} credits"
+    )
 ```
 
 ### A single lab result

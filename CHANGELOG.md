@@ -6,6 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Costs are printed in credits, not dollars.** The LLM gateway bills in
+  credits since 2026-12-18 (615.98 per USD of provider cost), and prism relays
+  that figure in `usage.estimated_cost`. The per-document line, the run
+  summaries, `DatabaseExtractionReport` and the example scripts and notebooks
+  now print `1,234.50 credits` where they printed `$1.235`. The fields
+  (`estimated_cost`, `total_cost`) keep their names and types; only the unit of
+  the number changed, on the gateway's side.
+
 ## [0.12.0] - 2026-12-17
 
 ### Changed
