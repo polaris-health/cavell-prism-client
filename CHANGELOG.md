@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-18
+
 ### Changed
 
 - **Costs are printed in credits, not dollars.** The LLM gateway bills in
